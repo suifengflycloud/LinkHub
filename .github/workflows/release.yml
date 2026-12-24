@@ -15,9 +15,14 @@ on:
         type: boolean
         required: false
         default: false
+      reuse_artifacts:
+        description: 'Optional comma-separated run_id:artifact_name pairs to assemble already-built installers and publish without rebuilding'
+        required: false
+        default: ''
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -26,6 +31,7 @@ concurrency:
 jobs:
   build-backend:
     name: Build & Test Java 21 Engine
+    if: inputs.reuse_artifacts == ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -55,6 +61,7 @@ jobs:
   build-desktop:
     name: Build Desktop (${{ matrix.label }})
     needs: build-backend
+    if: inputs.reuse_artifacts == ''
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -218,13 +225,54 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: build-desktop
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    if: >-
+      always() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.build-desktop.result == 'success')
+        || (inputs.publish_release == true && needs.build-desktop.result == 'success')
+        || (inputs.publish_release == true && inputs.reuse_artifacts != '' && needs.build-desktop.result == 'skipped')
+      )
     runs-on: ubuntu-latest
     steps:
-      - name: Download all platform installers
+      - name: Download installers from current workflow run
+        if: inputs.reuse_artifacts == ''
         uses: actions/download-artifact@v8
         with:
           path: release-assets
+
+      - name: Download verified installers from specified workflow runs
+        if: inputs.reuse_artifacts != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REUSE_ARTIFACTS: ${{ inputs.reuse_artifacts }}
+        run: |
+          mkdir -p release-assets
+          IFS=',' read -ra ITEMS <<< "$REUSE_ARTIFACTS"
+          idx=0
+          for raw in "${ITEMS[@]}"; do
+            item="$(echo "$raw" | xargs)"
+            [[ -z "$item" ]] && continue
+            run_id="${item%%:*}"
+            art_name="${item#*:}"
+            idx=$((idx + 1))
+            echo "Downloading artifact '${art_name}' from run #${run_id}..."
+            gh run download "$run_id" -R "${GITHUB_REPOSITORY}" -n "$art_name" -D "release-assets/reuse-${idx}-${art_name}"
+          done
+
+      - name: Stage installers and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p release-staging
+          find release-assets -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' -o -name '*.deb' -o -name '*.rpm' \) -exec cp -v {} release-staging/ \;
+          shopt -s nullglob
+          files=(release-staging/*)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "ERROR: No installer files found in release-assets!"
+            exit 1
+          fi
+          (cd release-staging && sha256sum * | sort -k2 > SHA256SUMS.txt)
+          ls -lh release-staging/
+          cat release-staging/SHA256SUMS.txt
 
       - name: Resolve release tag
         id: meta
@@ -247,12 +295,27 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: LinkHub ${{ steps.meta.outputs.tag }}
+          body: |
+            ## 📦 LinkHub ${{ steps.meta.outputs.tag }} 跨平台桌面客户端
+
+            所有安装包均内置精简版 **JDK 21 运行时（jlink JRE）**，下载安装即可运行，**无需本机额外安装 Java**。
+
+            ### 下载说明
+            - **Windows (x64)**：`*-setup.exe`（推荐，图形安装向导）或 `*.msi`（企业 MSI 安装包）
+            - **macOS Apple Silicon (M1–M4)**：`*_aarch64.dmg`
+            - **macOS Intel (x64)**：`*_x64.dmg`
+            - **Linux Debian / Ubuntu (x64)**：`*_amd64.deb`
+            - **Linux RHEL / Fedora / CentOS (x64)**：`*.x86_64.rpm`
+            - **完整性校验**：`SHA256SUMS.txt`
+
+            > **macOS 首次打开提示**：若提示“无法验证开发者”，请右键应用选择“打开”，或在终端执行 `xattr -cr /Applications/LinkHub.app`。
+
+            ### 核心特性
+            - **19 种数据源支持**：MySQL / PostgreSQL / MariaDB / SQLite / Oracle / SQL Server / ClickHouse / 达梦 DM8 / OceanBase / TiDB / 人大金仓 KingbaseES / Redis / MongoDB / Elasticsearch / Milvus / Qdrant / 阿里云 OSS / 腾讯云 COS / SSH & SFTP
+            - **专业工作台**：Monaco SQL IDE（智能补全、执行计划、安全护栏、大结果集虚拟滚动）、可视化 ER 图与 Schema Diff、流式导入导出、SQLite WAL + FTS5 全文检索
+            - **安全与性能**：PBKDF2 + AES-256-GCM 本地加密金库、Tauri 本地高熵 Token 鉴权、全栈 28 项安全与性能审计加固
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           files: |
-            release-assets/**/*.dmg
-            release-assets/**/*.exe
-            release-assets/**/*.msi
-            release-assets/**/*.deb
-            release-assets/**/*.rpm
+            release-staging/*
