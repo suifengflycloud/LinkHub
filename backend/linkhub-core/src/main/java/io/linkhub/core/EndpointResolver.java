@@ -7,6 +7,8 @@ import io.linkhub.common.model.ConnectionSaveRequest;
 import io.linkhub.common.model.ConnectionSecrets;
 import io.linkhub.spi.ResolvedEndpoint;
 import io.linkhub.storage.ConnectionRepository;
+import java.util.HashSet;
+import java.util.Set;
 import org.springframework.stereotype.Service;
 
 /**
@@ -26,10 +28,17 @@ public class EndpointResolver {
     }
 
     public ResolvedEndpoint resolveById(String connectionId) {
+        return resolveByIdInternal(connectionId, new HashSet<>());
+    }
+
+    private ResolvedEndpoint resolveByIdInternal(String connectionId, Set<String> visited) {
+        if (!visited.add(connectionId)) {
+            throw new LinkHubException("SSH_TUNNEL_CYCLE", "Cyclic SSH tunnel reference detected involving connection: " + connectionId);
+        }
         ConnectionProfile profile = connectionRepository.findById(connectionId)
                 .orElseThrow(() -> new LinkHubException("CONNECTION_NOT_FOUND", "Connection not found: " + connectionId));
         ConnectionSecrets secrets = connectionRepository.loadSecrets(connectionId);
-        return applySshTunnelIfNeeded(profile, secrets);
+        return applySshTunnelIfNeeded(profile, secrets, visited);
     }
 
     public ResolvedEndpoint resolveTransient(ConnectionSaveRequest req) {
@@ -68,15 +77,23 @@ public class EndpointResolver {
                 null,
                 null
         );
-        return applySshTunnelIfNeeded(profile, secrets);
+        Set<String> visited = new HashSet<>();
+        if (profile.id() != null && !profile.id().isBlank()) {
+            visited.add(profile.id());
+        }
+        return applySshTunnelIfNeeded(profile, secrets, visited);
     }
 
-    private ResolvedEndpoint applySshTunnelIfNeeded(ConnectionProfile profile, ConnectionSecrets secrets) {
+    private ResolvedEndpoint applySshTunnelIfNeeded(ConnectionProfile profile, ConnectionSecrets secrets, Set<String> visited) {
         if (profile.type() == DataSourceType.SSH || profile.type() == DataSourceType.SQLITE
                 || profile.sshTunnelId() == null || profile.sshTunnelId().isBlank()) {
             return ResolvedEndpoint.direct(profile, secrets);
         }
-        ResolvedEndpoint sshEndpoint = resolveById(profile.sshTunnelId());
+        ResolvedEndpoint sshEndpoint = resolveByIdInternal(profile.sshTunnelId(), visited);
+        if (sshEndpoint.profile().type() != DataSourceType.SSH) {
+            throw new LinkHubException("INVALID_SSH_TUNNEL",
+                    "Configured tunnel connection '" + sshEndpoint.profile().name() + "' is not an SSH connection");
+        }
         int localPort = driverRegistry.getSshDriver().openLocalPortForward(
                 sshEndpoint,
                 profile.host(),

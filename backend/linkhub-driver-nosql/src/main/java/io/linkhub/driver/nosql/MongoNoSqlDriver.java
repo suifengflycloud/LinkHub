@@ -120,14 +120,29 @@ public class MongoNoSqlDriver implements NoSqlDriver {
         return true;
     }
 
+    private static final Set<String> READ_ONLY_MONGO_COMMANDS = Set.of(
+            "ping", "buildinfo", "serverstatus", "listcollections", "collstats",
+            "dbstats", "count", "distinct", "find", "explain", "whatsmyuri",
+            "hostinfo", "listindexes", "connectionstatus", "hello", "ismaster"
+    );
+
     @Override
     public String executeCommand(ResolvedEndpoint endpoint, String commandJson) {
         if (commandJson == null || commandJson.isBlank()) return "{}";
         try {
-            MongoDatabase db = getClient(endpoint).getDatabase(resolveDbName(endpoint.profile()));
             Document cmd = Document.parse(commandJson.trim());
+            if (endpoint.profile().readOnly()) {
+                String primaryCmd = cmd.keySet().stream().findFirst().orElse("").toLowerCase(Locale.ROOT);
+                if (!READ_ONLY_MONGO_COMMANDS.contains(primaryCmd)) {
+                    throw new LinkHubException("READ_ONLY_BLOCKED",
+                            "MongoDB command '" + primaryCmd + "' is blocked while Read-Only mode is active.");
+                }
+            }
+            MongoDatabase db = getClient(endpoint).getDatabase(resolveDbName(endpoint.profile()));
             Document result = db.runCommand(cmd);
             return result.toJson();
+        } catch (LinkHubException e) {
+            throw e;
         } catch (Exception e) {
             throw new LinkHubException("MONGO_CMD_ERROR", "MongoDB command failed: " + e.getMessage(), e);
         }
@@ -144,10 +159,13 @@ public class MongoNoSqlDriver implements NoSqlDriver {
 
     @Override
     public void closeConnection(String connectionId) {
-        MongoClient removed = clients.remove(connectionId);
-        if (removed != null) {
-            try { removed.close(); } catch (Exception ignored) {}
-        }
+        clients.entrySet().removeIf(entry -> {
+            if (entry.getKey().startsWith(connectionId + "::")) {
+                try { entry.getValue().close(); } catch (Exception ignored) {}
+                return true;
+            }
+            return false;
+        });
     }
 
     @PreDestroy
@@ -159,7 +177,8 @@ public class MongoNoSqlDriver implements NoSqlDriver {
     }
 
     private MongoClient getClient(ResolvedEndpoint endpoint) {
-        return clients.computeIfAbsent(endpoint.profile().id(), id -> createClient(endpoint));
+        String cacheKey = endpoint.profile().id() + "::" + endpoint.effectiveHost() + ":" + endpoint.effectivePort();
+        return clients.computeIfAbsent(cacheKey, id -> createClient(endpoint));
     }
 
     private MongoClient createClient(ResolvedEndpoint endpoint) {
@@ -203,6 +222,6 @@ public class MongoNoSqlDriver implements NoSqlDriver {
     }
 
     private String encode(String s) {
-        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+        return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
 }

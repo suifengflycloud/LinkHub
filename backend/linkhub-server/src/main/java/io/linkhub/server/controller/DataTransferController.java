@@ -4,7 +4,9 @@ import io.linkhub.common.model.ApiResponse;
 import io.linkhub.common.model.DataImportResult;
 import io.linkhub.core.DataTransferService;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -49,14 +51,28 @@ public class DataTransferController {
             default -> MediaType.parseMediaType("text/csv; charset=utf-8");
         };
 
+        String safeFileName = sanitizeExportFilename(tableName) + "." + ext;
+        ContentDisposition disposition = ContentDisposition.attachment()
+                .filename(safeFileName, StandardCharsets.UTF_8)
+                .build();
+
         StreamingResponseBody body = out -> dataTransferService.exportTable(
                 connectionId, database, schema, tableName, fmt, maxRows, maskSensitiveData, out
         );
 
         return ResponseEntity.ok()
                 .contentType(mediaType)
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + tableName + "." + ext + "\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                 .body(body);
+    }
+
+    public static String sanitizeExportFilename(String raw) {
+        if (raw == null || raw.isBlank()) return "export";
+        String cleaned = raw.replaceAll("[^a-zA-Z0-9._-]", "_");
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1);
+        }
+        return cleaned.isEmpty() ? "export" : cleaned.substring(0, Math.min(120, cleaned.length()));
     }
 
     @PostMapping("/{connectionId}/import")

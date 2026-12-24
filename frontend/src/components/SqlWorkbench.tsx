@@ -46,9 +46,14 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
 
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const runQueryRef = useRef<(overrideSql?: string, confirmedHighRisk?: boolean) => Promise<void>>(async () => {});
 
   useEffect(() => {
     setSql(tab.sql || '');
+    setResult(null);
+    setExplainTree(null);
+    setErrorMsg(null);
+    setPendingGuard(null);
   }, [tab.id]);
 
   // Load primary keys for inline editing & auto-run table preview tabs
@@ -75,6 +80,9 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
       const model = ed.getModel();
       if (sel && model && !sel.isEmpty()) {
         return model.getValueInRange(sel);
+      }
+      if (model) {
+        return model.getValue();
       }
     }
     return sql;
@@ -211,6 +219,8 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
     notify('success', `Saved script "${title}" to local SQLite library`);
   };
 
+  runQueryRef.current = runQuery;
+
   const handleEditorMount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
     monaco.editor.defineTheme('linkhub-obsidian', {
@@ -235,7 +245,7 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
     monaco.editor.setTheme(theme === 'dark' ? 'linkhub-obsidian' : 'vs');
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-      runQuery();
+      runQueryRef.current();
     });
   };
 

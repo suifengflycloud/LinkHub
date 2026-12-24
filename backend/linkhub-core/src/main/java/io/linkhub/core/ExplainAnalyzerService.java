@@ -3,9 +3,12 @@ package io.linkhub.core;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.linkhub.common.enums.DataSourceType;
+import io.linkhub.common.exception.SecurityGuardException;
 import io.linkhub.common.model.ExplainPlanTree;
 import io.linkhub.common.model.QueryExecuteRequest;
 import io.linkhub.common.model.QueryResult;
+import io.linkhub.common.model.SqlSafetyReport;
+import io.linkhub.security.SqlSafetyAnalyzer;
 import io.linkhub.spi.ResolvedEndpoint;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -31,20 +34,34 @@ public class ExplainAnalyzerService {
 
     private final EndpointResolver endpointResolver;
     private final DriverRegistry driverRegistry;
+    private final SqlSafetyAnalyzer safetyAnalyzer;
     private final ObjectMapper objectMapper;
 
     public ExplainAnalyzerService(
             EndpointResolver endpointResolver,
             DriverRegistry driverRegistry,
+            SqlSafetyAnalyzer safetyAnalyzer,
             ObjectMapper objectMapper
     ) {
         this.endpointResolver = endpointResolver;
         this.driverRegistry = driverRegistry;
+        this.safetyAnalyzer = safetyAnalyzer;
         this.objectMapper = objectMapper;
     }
 
     public ExplainPlanTree analyzeExplain(QueryExecuteRequest req) {
         ResolvedEndpoint endpoint = endpointResolver.resolveById(req.connectionId());
+        SqlSafetyReport report = safetyAnalyzer.analyze(
+                req.sql(), endpoint.profile().environment(), endpoint.profile().readOnly()
+        );
+        if (report.blockedByReadOnly() || report.writeOperation()) {
+            throw new SecurityGuardException(
+                    "EXPLAIN_WRITE_BLOCKED",
+                    "Visual EXPLAIN only permits read-only SELECT queries to prevent unintended write or chained execution.",
+                    report
+            );
+        }
+
         DataSourceType type = endpoint.profile().type();
         QueryResult raw = driverRegistry.getRdbmsDriver(type).explainQuery(
                 endpoint, req.database(), req.schema(), req.sql(), req.executionId()
@@ -90,7 +107,8 @@ public class ExplainAnalyzerService {
 
         for (int i = 0; i < raw.rows().size(); i++) {
             List<Object> row = raw.rows().get(i);
-            String id = row.size() > 0 && row.get(0) != null ? String.valueOf(row.get(0)) : String.valueOf(i + 1);
+            if (row == null || row.isEmpty()) continue;
+            String id = row.get(0) != null ? String.valueOf(row.get(0)) : String.valueOf(i + 1);
             String parent = row.size() > 1 && row.get(1) != null ? String.valueOf(row.get(1)) : "0";
             String detail = row.size() >= 4 && row.get(3) != null
                     ? String.valueOf(row.get(3))

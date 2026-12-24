@@ -1,6 +1,8 @@
 package io.linkhub.security;
 
 import io.linkhub.common.exception.LinkHubException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -55,12 +57,18 @@ public class CryptoVaultService {
                 .build();
         Argon2BytesGenerator generator = new Argon2BytesGenerator();
         generator.init(params);
-        byte[] pwdBytes = new String(passphrase).getBytes(StandardCharsets.UTF_8);
+        CharBuffer charBuf = CharBuffer.wrap(passphrase);
+        ByteBuffer byteBuf = StandardCharsets.UTF_8.encode(charBuf);
+        byte[] pwdBytes = new byte[byteBuf.remaining()];
+        byteBuf.get(pwdBytes);
         try {
             generator.generateBytes(pwdBytes, derived);
             return derived;
         } finally {
             Arrays.fill(pwdBytes, (byte) 0);
+            if (byteBuf.hasArray()) {
+                Arrays.fill(byteBuf.array(), (byte) 0);
+            }
         }
     }
 
@@ -102,8 +110,12 @@ public class CryptoVaultService {
     }
 
     public EncryptedPayload encrypt(String plaintext, String aadContext) {
-        byte[] key = requireActiveKey();
-        return encryptWithKey(plaintext, aadContext, key);
+        byte[] keyCopy = requireActiveKeyCopy();
+        try {
+            return encryptWithKey(plaintext, aadContext, keyCopy);
+        } finally {
+            Arrays.fill(keyCopy, (byte) 0);
+        }
     }
 
     public EncryptedPayload encryptWithKey(String plaintext, String aadContext, byte[] key) {
@@ -129,8 +141,12 @@ public class CryptoVaultService {
     }
 
     public String decrypt(String ciphertextB64, String ivB64, String aadContext) {
-        byte[] key = requireActiveKey();
-        return decryptWithKey(ciphertextB64, ivB64, aadContext, key);
+        byte[] keyCopy = requireActiveKeyCopy();
+        try {
+            return decryptWithKey(ciphertextB64, ivB64, aadContext, keyCopy);
+        } finally {
+            Arrays.fill(keyCopy, (byte) 0);
+        }
     }
 
     public String decryptWithKey(String ciphertextB64, String ivB64, String aadContext, byte[] key) {
@@ -166,12 +182,12 @@ public class CryptoVaultService {
         }
     }
 
-    private synchronized byte[] requireActiveKey() {
+    private synchronized byte[] requireActiveKeyCopy() {
         if (!isUnlocked()) {
             throw new LinkHubException("VAULT_LOCKED", "Credential vault is locked. Please unlock the vault first.");
         }
         this.lastActivityAt = Instant.now();
-        return activeMasterKey;
+        return Arrays.copyOf(activeMasterKey, activeMasterKey.length);
     }
 
     private void wipeCurrentKey() {

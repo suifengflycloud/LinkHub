@@ -145,13 +145,16 @@ public class PgVectorDriver implements VectorDriver {
                     Map<String, Object> payload = new LinkedHashMap<>();
                     String id = String.valueOf(idx);
                     double score = 0.0;
+                    List<Double> embedding = null;
                     for (int i = 1; i <= cols; i++) {
                         String label = meta.getColumnLabel(i);
                         Object val = rs.getObject(i);
                         if ("_lh_score".equals(label)) {
                             score = val instanceof Number n ? n.doubleValue() : 0.0;
-                        } else if (label.equals(vecCol) && !request.withVector()) {
-                            continue;
+                        } else if (label.equals(vecCol)) {
+                            if (request.withVector() && val != null) {
+                                embedding = parsePgVector(val.toString());
+                            }
                         } else {
                             if ("id".equalsIgnoreCase(label) && val != null) {
                                 id = String.valueOf(val);
@@ -159,7 +162,7 @@ public class PgVectorDriver implements VectorDriver {
                             payload.put(label, val != null ? val.toString() : null);
                         }
                     }
-                    hits.add(new VectorSearchHit(id, score, payload, null));
+                    hits.add(new VectorSearchHit(id, score, payload, embedding));
                 }
             }
             return hits;
@@ -173,10 +176,40 @@ public class PgVectorDriver implements VectorDriver {
 
     private Connection openConnection(ResolvedEndpoint endpoint) throws SQLException {
         int port = endpoint.effectivePort() > 0 ? endpoint.effectivePort() : 5432;
-        String db = endpoint.profile().databaseName().isBlank() ? "postgres" : endpoint.profile().databaseName();
-        String ssl = endpoint.profile().sslEnabled() ? "?sslmode=require" : "";
-        String url = String.format("jdbc:postgresql://%s:%d/%s%s", endpoint.effectiveHost(), port, db, ssl);
-        return DriverManager.getConnection(url, endpoint.profile().username(), endpoint.secrets().password());
+        String db = endpoint.profile().databaseName().isBlank() ? "postgres" : endpoint.profile().databaseName().trim();
+        if (db.contains("?") || db.contains("&") || db.contains(";") || db.contains("#")) {
+            throw new LinkHubException("INVALID_DATABASE_NAME", "Invalid PostgreSQL database name");
+        }
+        String url = String.format("jdbc:postgresql://%s:%d/%s", endpoint.effectiveHost(), port, db);
+        java.util.Properties props = new java.util.Properties();
+        if (endpoint.profile().username() != null && !endpoint.profile().username().isBlank()) {
+            props.setProperty("user", endpoint.profile().username());
+        }
+        if (endpoint.secrets().password() != null && !endpoint.secrets().password().isEmpty()) {
+            props.setProperty("password", endpoint.secrets().password());
+        }
+        props.setProperty("connectTimeout", "8");
+        props.setProperty("socketTimeout", "20");
+        if (endpoint.profile().sslEnabled()) {
+            props.setProperty("sslmode", "require");
+        }
+        return DriverManager.getConnection(url, props);
+    }
+
+    private List<Double> parsePgVector(String raw) {
+        String s = raw.trim();
+        if (s.startsWith("[") && s.endsWith("]")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        if (s.isEmpty()) return null;
+        String[] parts = s.split(",");
+        List<Double> list = new ArrayList<>(parts.length);
+        try {
+            for (String p : parts) list.add(Double.parseDouble(p.trim()));
+            return list;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private int parseDimension(String vecType) {

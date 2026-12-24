@@ -1,5 +1,6 @@
 package io.linkhub.core;
 
+import io.linkhub.common.enums.DataSourceType;
 import io.linkhub.common.model.DatabaseObjectSummary;
 import io.linkhub.common.model.SchemaDiffReport;
 import io.linkhub.common.model.TableDetails;
@@ -11,7 +12,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 
@@ -21,6 +27,8 @@ import org.springframework.stereotype.Service;
  */
 @Service
 public class SchemaDiffService {
+
+    private static final int MAX_DIFF_TABLES = 200;
 
     private final EndpointResolver endpointResolver;
     private final DriverRegistry driverRegistry;
@@ -36,6 +44,7 @@ public class SchemaDiffService {
     ) {
         ResolvedEndpoint srcEp = endpointResolver.resolveById(sourceConnId);
         ResolvedEndpoint tgtEp = endpointResolver.resolveById(targetConnId);
+        DataSourceType targetType = tgtEp.profile().type();
 
         Map<String, TableDetails> srcTables = loadSchemaMap(srcEp, sourceDb, sourceSchema);
         Map<String, TableDetails> tgtTables = loadSchemaMap(tgtEp, targetDb, targetSchema);
@@ -54,23 +63,25 @@ public class SchemaDiffService {
         for (String tableName : allTableNames) {
             TableDetails src = srcTables.get(tableName);
             TableDetails tgt = tgtTables.get(tableName);
+            String displayName = src != null ? src.tableName() : tgt.tableName();
+            String qTable = quoteIdent(displayName, targetType);
 
             if (src != null && tgt == null) {
                 added++;
                 String ddl = (src.ddl() != null && !src.ddl().isBlank() && !src.ddl().startsWith("--"))
                         ? ensureSemicolon(src.ddl())
-                        : synthesizeCreateTable(src);
+                        : synthesizeCreateTable(src, targetType);
                 tableDiffs.add(new SchemaDiffReport.TableDiff(
-                        tableName, "ADDED", List.of(), List.of(), ddl
+                        displayName, "ADDED", List.of(), List.of(), ddl
                 ));
-                fullSql.append("-- [ADDED TABLE] ").append(tableName).append("\n").append(ddl).append("\n\n");
+                fullSql.append("-- [ADDED TABLE] ").append(displayName).append("\n").append(ddl).append("\n\n");
             } else if (src == null && tgt != null) {
                 removed++;
-                String dropSql = "-- Review carefully before uncommenting destructive drop:\n-- DROP TABLE \"" + tableName + "\";";
+                String dropSql = "-- Review carefully before uncommenting destructive drop:\n-- DROP TABLE " + qTable + ";";
                 tableDiffs.add(new SchemaDiffReport.TableDiff(
-                        tableName, "REMOVED", List.of(), List.of(), dropSql
+                        displayName, "REMOVED", List.of(), List.of(), dropSql
                 ));
-                fullSql.append("-- [REMOVED TABLE] ").append(tableName).append("\n").append(dropSql).append("\n\n");
+                fullSql.append("-- [REMOVED TABLE] ").append(displayName).append("\n").append(dropSql).append("\n\n");
             } else if (src != null) {
                 List<SchemaDiffReport.ColumnDiff> colDiffs = new ArrayList<>();
                 List<String> idxChanges = new ArrayList<>();
@@ -84,16 +95,17 @@ public class SchemaDiffService {
                 for (var entry : srcCols.entrySet()) {
                     TableDetails.ColumnSchema sc = entry.getValue();
                     TableDetails.ColumnSchema tc = tgtCols.get(entry.getKey());
+                    String qCol = quoteIdent(sc.name(), targetType);
                     if (tc == null) {
                         colDiffs.add(new SchemaDiffReport.ColumnDiff(sc.name(), "ADDED", formatCol(sc), null));
-                        tblSql.append("ALTER TABLE \"").append(tableName).append("\" ADD COLUMN \"")
-                                .append(sc.name()).append("\" ").append(formatCol(sc)).append(";\n");
+                        tblSql.append("ALTER TABLE ").append(qTable).append(" ADD COLUMN ")
+                                .append(qCol).append(" ").append(formatCol(sc)).append(";\n");
                     } else if (!formatCol(sc).equalsIgnoreCase(formatCol(tc))) {
                         colDiffs.add(new SchemaDiffReport.ColumnDiff(sc.name(), "MODIFIED", formatCol(sc), formatCol(tc)));
                         tblSql.append("-- Column modified: ").append(sc.name())
                                 .append(" (").append(formatCol(tc)).append(" -> ").append(formatCol(sc)).append(")\n")
-                                .append("ALTER TABLE \"").append(tableName).append("\" ALTER COLUMN \"")
-                                .append(sc.name()).append("\" TYPE ").append(sc.typeName()).append(";\n");
+                                .append("ALTER TABLE ").append(qTable).append(" ALTER COLUMN ")
+                                .append(qCol).append(" TYPE ").append(sc.typeName()).append(";\n");
                     }
                 }
 
@@ -101,8 +113,8 @@ public class SchemaDiffService {
                     if (!srcCols.containsKey(entry.getKey())) {
                         TableDetails.ColumnSchema tc = entry.getValue();
                         colDiffs.add(new SchemaDiffReport.ColumnDiff(tc.name(), "REMOVED", null, formatCol(tc)));
-                        tblSql.append("-- Review before dropping column:\n-- ALTER TABLE \"").append(tableName)
-                                .append("\" DROP COLUMN \"").append(tc.name()).append("\";\n");
+                        tblSql.append("-- Review before dropping column:\n-- ALTER TABLE ").append(qTable)
+                                .append(" DROP COLUMN ").append(quoteIdent(tc.name(), targetType)).append(";\n");
                     }
                 }
 
@@ -110,9 +122,12 @@ public class SchemaDiffService {
                         .map(i -> i.name().toLowerCase()).collect(Collectors.toSet());
                 for (TableDetails.IndexSchema idx : src.indexes()) {
                     if (!tgtIdxNames.contains(idx.name().toLowerCase())) {
-                        String cols = idx.columns().stream().map(c -> "\"" + c + "\"").collect(Collectors.joining(", "));
-                        String createIdx = "CREATE " + (idx.unique() ? "UNIQUE " : "") + "INDEX \"" + idx.name()
-                                + "\" ON \"" + tableName + "\" (" + cols + ");";
+                        String cols = idx.columns().stream()
+                                .map(c -> quoteIdent(c, targetType))
+                                .collect(Collectors.joining(", "));
+                        String createIdx = "CREATE " + (idx.unique() ? "UNIQUE " : "") + "INDEX "
+                                + quoteIdent(idx.name(), targetType)
+                                + " ON " + qTable + " (" + cols + ");";
                         idxChanges.add("+ INDEX " + idx.name() + " (" + String.join(", ", idx.columns()) + ")");
                         tblSql.append(createIdx).append("\n");
                     }
@@ -120,12 +135,12 @@ public class SchemaDiffService {
 
                 if (colDiffs.isEmpty() && idxChanges.isEmpty()) {
                     identical++;
-                    tableDiffs.add(new SchemaDiffReport.TableDiff(tableName, "IDENTICAL", List.of(), List.of(), ""));
+                    tableDiffs.add(new SchemaDiffReport.TableDiff(displayName, "IDENTICAL", List.of(), List.of(), ""));
                 } else {
                     modified++;
                     String sqlBlock = tblSql.toString().trim();
-                    tableDiffs.add(new SchemaDiffReport.TableDiff(tableName, "MODIFIED", colDiffs, idxChanges, sqlBlock));
-                    fullSql.append("-- [MODIFIED TABLE] ").append(tableName).append("\n").append(sqlBlock).append("\n\n");
+                    tableDiffs.add(new SchemaDiffReport.TableDiff(displayName, "MODIFIED", colDiffs, idxChanges, sqlBlock));
+                    fullSql.append("-- [MODIFIED TABLE] ").append(displayName).append("\n").append(sqlBlock).append("\n\n");
                 }
             }
         }
@@ -145,14 +160,36 @@ public class SchemaDiffService {
 
     private Map<String, TableDetails> loadSchemaMap(ResolvedEndpoint ep, String db, String schema) {
         RdbmsDriver driver = driverRegistry.getRdbmsDriver(ep.profile().type());
-        List<DatabaseObjectSummary> tables = driver.listTables(ep, db, schema);
-        Map<String, TableDetails> map = new LinkedHashMap<>();
-        for (DatabaseObjectSummary t : tables) {
-            if (!"TABLE".equalsIgnoreCase(t.type()) && !"BASE TABLE".equalsIgnoreCase(t.type())) continue;
-            try {
-                TableDetails details = driver.getTableDetails(ep, db, schema, t.name());
-                map.put(details.tableName(), details);
-            } catch (Exception ignored) {}
+        List<DatabaseObjectSummary> tables = driver.listTables(ep, db, schema).stream()
+                .filter(t -> "TABLE".equalsIgnoreCase(t.type()) || "BASE TABLE".equalsIgnoreCase(t.type()))
+                .limit(MAX_DIFF_TABLES)
+                .toList();
+
+        Map<String, TableDetails> map = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        int maxConcurrency = ep.profile().type() == DataSourceType.SQLITE ? 2 : 5;
+        Semaphore permits = new Semaphore(maxConcurrency);
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<TableDetails>> futures = new ArrayList<>(tables.size());
+            for (DatabaseObjectSummary t : tables) {
+                futures.add(executor.submit(() -> {
+                    permits.acquire();
+                    try {
+                        return driver.getTableDetails(ep, db, schema, t.name());
+                    } catch (Exception ignored) {
+                        return null;
+                    } finally {
+                        permits.release();
+                    }
+                }));
+            }
+            for (Future<TableDetails> f : futures) {
+                try {
+                    TableDetails details = f.get();
+                    if (details != null) {
+                        map.put(details.tableName(), details);
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         return map;
     }
@@ -169,11 +206,20 @@ public class SchemaDiffService {
         return sb.toString();
     }
 
-    private String synthesizeCreateTable(TableDetails t) {
+    private String synthesizeCreateTable(TableDetails t, DataSourceType targetType) {
         String cols = t.columns().stream()
-                .map(c -> "    \"" + c.name() + "\" " + formatCol(c) + (c.primaryKey() ? " PRIMARY KEY" : ""))
+                .map(c -> "    " + quoteIdent(c.name(), targetType) + " " + formatCol(c) + (c.primaryKey() ? " PRIMARY KEY" : ""))
                 .collect(Collectors.joining(",\n"));
-        return "CREATE TABLE \"" + t.tableName() + "\" (\n" + cols + "\n);";
+        return "CREATE TABLE " + quoteIdent(t.tableName(), targetType) + " (\n" + cols + "\n);";
+    }
+
+    private String quoteIdent(String ident, DataSourceType type) {
+        if (type == DataSourceType.SQLSERVER) {
+            return "[" + ident.replace("]", "]]") + "]";
+        }
+        String q = (type == DataSourceType.MYSQL || type == DataSourceType.TIDB
+                || type == DataSourceType.OCEANBASE || type == DataSourceType.CLICKHOUSE) ? "`" : "\"";
+        return q + ident.replace(q, q + q) + q;
     }
 
     private String ensureSemicolon(String sql) {

@@ -2,7 +2,8 @@
 
 use rand::RngCore;
 use serde::Serialize;
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -111,15 +112,36 @@ fn spawn_java_engine(resource_dir: Option<&PathBuf>, port: u16, token: &str) -> 
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn().ok()
+    match cmd.spawn() {
+        Ok(child) => Some(child),
+        Err(err) => {
+            eprintln!("[LinkHub] Failed to spawn Java engine ({:?}): {}", java_bin, err);
+            None
+        }
+    }
 }
 
-fn wait_for_engine_port(port: u16, timeout: Duration) {
+fn wait_for_engine_health(port: u16, timeout: Duration) {
     let deadline = Instant::now() + timeout;
-    let addr = format!("127.0.0.1:{}", port);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let probe = format!(
+        "GET /api/v1/system/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+
     while Instant::now() < deadline {
-        if TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(120)).is_ok() {
-            return;
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            if stream.write_all(probe.as_bytes()).is_ok() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.contains("200") {
+                        return;
+                    }
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -168,7 +190,7 @@ fn main() {
                         };
                     }
                 }
-                wait_for_engine_port(port, Duration::from_secs(12));
+                wait_for_engine_health(port, Duration::from_secs(20));
             }
             Ok(())
         })

@@ -528,49 +528,49 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         HikariConfig cfg = new HikariConfig();
         cfg.setPoolName("linkhub-" + p.type().name().toLowerCase(Locale.ROOT) + "-" + p.id().substring(0, Math.min(8, p.id().length())));
         cfg.setMaximumPoolSize(p.type() == DataSourceType.SQLITE ? 2 : maxPoolSize);
-        cfg.setMinimumIdle(1);
+        cfg.setMinimumIdle(0);
         cfg.setConnectionTimeout(12_000);
         cfg.setIdleTimeout(180_000);
         cfg.setMaxLifetime(600_000);
 
+        String safeDb = p.type() == DataSourceType.SQLITE ? nonNull(db) : sanitizeJdbcDbName(db);
         String url;
         switch (p.type()) {
             case MYSQL -> {
                 String ssl = p.sslEnabled() ? "REQUIRED" : "PREFERRED";
                 url = String.format("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=UTF-8&sslMode=%s&allowPublicKeyRetrieval=true&serverTimezone=UTC",
-                        host, port, nonNull(db), ssl);
+                        host, port, safeDb, ssl);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case TIDB -> {
                 String ssl = p.sslEnabled() ? "VERIFY_IDENTITY" : "PREFERRED";
                 url = String.format("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=UTF-8&sslMode=%s&allowPublicKeyRetrieval=true&serverTimezone=UTC&enabledTLSProtocols=TLSv1.2,TLSv1.3",
-                        host, port, nonNull(db), ssl);
+                        host, port, safeDb, ssl);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case OCEANBASE -> {
                 cfg.setDriverClassName("com.oceanbase.jdbc.Driver");
                 String sslParam = p.sslEnabled() ? "&useSSL=true" : "&useSSL=false";
-                String dbPart = nonNull(db);
                 url = String.format("jdbc:oceanbase://%s:%d/%s?useUnicode=true&characterEncoding=UTF-8%s",
-                        host, port, dbPart, sslParam);
+                        host, port, safeDb, sslParam);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case POSTGRESQL -> {
-                String dbPart = isBlank(db) ? "postgres" : db;
+                String dbPart = isBlank(safeDb) ? "postgres" : safeDb;
                 String sslParam = p.sslEnabled() ? "?sslmode=require" : "";
                 url = String.format("jdbc:postgresql://%s:%d/%s%s", host, port, dbPart, sslParam);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case KINGBASE -> {
                 cfg.setDriverClassName("com.kingbase8.Driver");
-                String dbPart = isBlank(db) ? "test" : db;
+                String dbPart = isBlank(safeDb) ? "test" : safeDb;
                 String sslParam = p.sslEnabled() ? "?ssl=true&sslmode=require" : "";
                 url = String.format("jdbc:kingbase8://%s:%d/%s%s", host, port, dbPart, sslParam);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case ORACLE -> {
                 cfg.setDriverClassName("oracle.jdbc.OracleDriver");
-                String serviceOrSid = isBlank(db) ? "ORCL" : db;
+                String serviceOrSid = isBlank(safeDb) ? "ORCL" : safeDb;
                 boolean sidMode = "SID".equalsIgnoreCase(option(p, "oracleMode"));
                 url = sidMode
                         ? String.format("jdbc:oracle:thin:@%s:%d:%s", host, port, serviceOrSid)
@@ -579,7 +579,7 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
             }
             case SQLSERVER -> {
                 cfg.setDriverClassName("com.microsoft.sqlserver.jdbc.SQLServerDriver");
-                String dbParam = isBlank(db) ? "" : ";databaseName=" + db;
+                String dbParam = isBlank(safeDb) ? "" : ";databaseName=" + safeDb;
                 String encrypt = p.sslEnabled() ? "true;trustServerCertificate=false" : "false;trustServerCertificate=true";
                 url = String.format("jdbc:sqlserver://%s:%d%s;encrypt=%s", host, port, dbParam, encrypt);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
@@ -587,13 +587,13 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
             case CLICKHOUSE -> {
                 cfg.setDriverClassName("com.clickhouse.jdbc.ClickHouseDriver");
                 String scheme = p.sslEnabled() ? "https" : "http";
-                String dbPart = isBlank(db) ? "default" : db;
+                String dbPart = isBlank(safeDb) ? "default" : safeDb;
                 url = String.format("jdbc:clickhouse:%s://%s:%d/%s", scheme, host, port, dbPart);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case DAMENG -> {
                 cfg.setDriverClassName("dm.jdbc.driver.DmDriver");
-                String schemaParam = isBlank(db) ? "" : "?schema=" + db;
+                String schemaParam = isBlank(safeDb) ? "" : "?schema=" + safeDb;
                 url = String.format("jdbc:dm://%s:%d%s", host, port, schemaParam);
                 setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
@@ -606,6 +606,19 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
 
         cfg.setJdbcUrl(url);
         return new HikariDataSource(cfg);
+    }
+
+    private String sanitizeJdbcDbName(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        String trimmed = raw.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c == '?' || c == '&' || c == ';' || c == '#' || c == '\r' || c == '\n' || c == '\0') {
+                throw new LinkHubException("INVALID_DATABASE_NAME",
+                        "Database name contains disallowed JDBC URL control character: '" + c + "'");
+            }
+        }
+        return trimmed;
     }
 
     private void listSqliteTables(Connection conn, List<DatabaseObjectSummary> tables) throws SQLException {

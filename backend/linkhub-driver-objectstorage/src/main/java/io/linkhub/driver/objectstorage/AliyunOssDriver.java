@@ -247,10 +247,14 @@ public class AliyunOssDriver implements ObjectStorageDriver {
         if (accessKeyId == null || accessKeyId.isBlank() || accessKeySecret == null || accessKeySecret.isBlank()) {
             throw new LinkHubException("OSS_MISSING_CREDENTIALS", "Aliyun OSS requires AccessKey ID and AccessKey Secret");
         }
+        com.aliyun.oss.ClientBuilderConfiguration conf = new com.aliyun.oss.ClientBuilderConfiguration();
+        conf.setConnectionTimeout(8_000);
+        conf.setSocketTimeout(20_000);
+        conf.setMaxErrorRetry(1);
         if (stsToken != null && !stsToken.isBlank()) {
-            return new OSSClientBuilder().build(ep, accessKeyId, accessKeySecret, stsToken);
+            return new OSSClientBuilder().build(ep, accessKeyId, accessKeySecret, stsToken, conf);
         }
-        return new OSSClientBuilder().build(ep, accessKeyId, accessKeySecret);
+        return new OSSClientBuilder().build(ep, accessKeyId, accessKeySecret, conf);
     }
 
     private String normalizeEndpoint(ResolvedEndpoint endpoint) {
@@ -258,7 +262,7 @@ public class AliyunOssDriver implements ObjectStorageDriver {
         if (raw.startsWith("http://") || raw.startsWith("https://")) {
             return raw;
         }
-        String scheme = endpoint.profile().sslEnabled() ? "https://" : "https://";
+        String scheme = endpoint.profile().sslEnabled() ? "https://" : "http://";
         return scheme + raw;
     }
 

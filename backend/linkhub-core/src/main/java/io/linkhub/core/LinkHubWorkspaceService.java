@@ -249,7 +249,16 @@ public class LinkHubWorkspaceService {
 
     public QueryResult explainSql(QueryExecuteRequest req) {
         ResolvedEndpoint endpoint = endpointResolver.resolveById(req.connectionId());
-        return driverRegistry.getRdbmsDriver(endpoint.profile().type()).explainQuery(
+        ConnectionProfile profile = endpoint.profile();
+        SqlSafetyReport report = safetyAnalyzer.analyze(req.sql(), profile.environment(), profile.readOnly());
+        if (report.blockedByReadOnly() || report.writeOperation()) {
+            throw new SecurityGuardException(
+                    "EXPLAIN_WRITE_BLOCKED",
+                    "EXPLAIN only permits read-only SELECT queries to prevent unintended write or chained statement execution.",
+                    report
+            );
+        }
+        return driverRegistry.getRdbmsDriver(profile.type()).explainQuery(
                 endpoint, req.database(), req.schema(), req.sql(), req.executionId()
         );
     }

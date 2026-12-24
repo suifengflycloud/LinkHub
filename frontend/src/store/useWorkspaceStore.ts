@@ -315,8 +315,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   openTablePreview: (conn, database, table) => {
-    const q = conn.type === 'MYSQL' ? '`' : '"';
-    const sql = `SELECT * FROM ${q}${table.name}${q} LIMIT 200;`;
+    let sql: string;
+    if (conn.type === 'SQLSERVER') {
+      const safe = `[${table.name.replace(/\]/g, ']]')}]`;
+      sql = `SELECT TOP 200 * FROM ${safe};`;
+    } else if (conn.type === 'ORACLE') {
+      const safe = `"${table.name.replace(/"/g, '""')}"`;
+      sql = `SELECT * FROM ${safe} FETCH FIRST 200 ROWS ONLY;`;
+    } else if (
+      conn.type === 'MYSQL' ||
+      conn.type === 'TIDB' ||
+      conn.type === 'OCEANBASE' ||
+      conn.type === 'CLICKHOUSE'
+    ) {
+      const safe = `\`${table.name.replace(/`/g, '``')}\``;
+      sql = `SELECT * FROM ${safe} LIMIT 200;`;
+    } else {
+      const safe = `"${table.name.replace(/"/g, '""')}"`;
+      sql = `SELECT * FROM ${safe} LIMIT 200;`;
+    }
     get().openTab({
       id: `preview-${conn.id}-${database}-${table.name}`,
       kind: 'sql',

@@ -8,7 +8,8 @@ import io.linkhub.security.IpcSessionTokenService;
 import io.linkhub.spi.ResolvedEndpoint;
 import io.linkhub.spi.SshDriver;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -119,16 +120,24 @@ public class SshWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void pumpStdout(WebSocketSession session, SshDriver.SshShellHandle shell) {
-        byte[] buffer = new byte[4096];
-        try (InputStream in = shell.stdout()) {
+        char[] buffer = new char[4096];
+        try (Reader reader = new InputStreamReader(shell.stdout(), StandardCharsets.UTF_8)) {
             int n;
-            while (session.isOpen() && shell.isOpen() && (n = in.read(buffer)) != -1) {
-                String chunk = new String(buffer, 0, n, StandardCharsets.UTF_8);
+            while (session.isOpen() && shell.isOpen() && (n = reader.read(buffer)) != -1) {
+                String chunk = new String(buffer, 0, n);
                 sendJson(session, Map.of("type", "output", "data", chunk));
             }
         } catch (Exception ignored) {
             // Normal termination when channel or socket closes
         } finally {
+            SshDriver.SshShellHandle removed = activeShells.remove(session.getId());
+            try {
+                if (removed != null) {
+                    removed.close();
+                } else {
+                    shell.close();
+                }
+            } catch (Exception ignored) {}
             try {
                 if (session.isOpen()) {
                     sendJson(session, Map.of("type", "closed", "message", "SSH session closed"));
@@ -138,10 +147,15 @@ public class SshWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
-    private synchronized void sendJson(WebSocketSession session, Map<String, Object> payload) {
+    private void sendJson(WebSocketSession session, Map<String, Object> payload) {
         if (!session.isOpen()) return;
         try {
-            session.sendMessage(new TextMessage(objectMapper.writeValueAsString(payload)));
+            String json = objectMapper.writeValueAsString(payload);
+            synchronized (session) {
+                if (session.isOpen()) {
+                    session.sendMessage(new TextMessage(json));
+                }
+            }
         } catch (IOException ignored) {}
     }
 

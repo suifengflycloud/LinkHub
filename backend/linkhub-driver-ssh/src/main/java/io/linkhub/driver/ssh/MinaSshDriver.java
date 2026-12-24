@@ -15,6 +15,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.KeyPair;
 import java.security.PublicKey;
 import java.time.Duration;
@@ -22,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,11 +46,12 @@ import org.apache.sshd.sftp.client.SftpClient;
 import org.apache.sshd.sftp.client.SftpClientFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
  * Modern Apache MINA SSHD engine providing interactive PTY shells, SFTP file operations,
- * lightweight Linux telemetry collection, and reusable local port forwarding tunnels.
+ * lightweight Linux telemetry collection, TOFU known_hosts verification, and reusable local port forwarding tunnels.
  */
 @Component
 public class MinaSshDriver implements SshDriver {
@@ -53,11 +59,24 @@ public class MinaSshDriver implements SshDriver {
     private static final Logger log = LoggerFactory.getLogger(MinaSshDriver.class);
 
     private SshClient sshClient;
+    private final Path knownHostsFile;
+    private final ConcurrentHashMap<String, String> knownHostFingerprints = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ClientSession> tunnelSessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> activeForwardPorts = new ConcurrentHashMap<>();
 
+    public MinaSshDriver() {
+        this(Path.of(System.getProperty("user.home"), ".linkhub"));
+    }
+
+    @Autowired
+    public MinaSshDriver(@Autowired(required = false) Path linkhubDataDir) {
+        Path baseDir = linkhubDataDir != null ? linkhubDataDir : Path.of(System.getProperty("user.home"), ".linkhub");
+        this.knownHostsFile = baseDir.resolve("known_hosts");
+    }
+
     @PostConstruct
     public void start() {
+        loadKnownHosts();
         sshClient = SshClient.setUpDefaultClient();
         sshClient.start();
     }
@@ -106,17 +125,21 @@ public class MinaSshDriver implements SshDriver {
 
     @Override
     public SshShellHandle openShell(ResolvedEndpoint endpoint, int cols, int rows) {
+        ClientSession session = null;
+        ChannelShell channel = null;
         try {
-            ClientSession session = openAuthenticatedSession(endpoint, new AtomicReference<>());
-            ChannelShell channel = session.createShellChannel();
+            session = openAuthenticatedSession(endpoint, new AtomicReference<>());
+            channel = session.createShellChannel();
             channel.setPtyType("xterm-256color");
             channel.setPtyColumns(Math.max(40, cols));
             channel.setPtyLines(Math.max(12, rows));
             channel.setUsePty(true);
             channel.open().verify(10, TimeUnit.SECONDS);
 
-            OutputStream stdin = channel.getInvertedIn();
-            InputStream stdout = channel.getInvertedOut();
+            final ClientSession boundSession = session;
+            final ChannelShell boundChannel = channel;
+            OutputStream stdin = boundChannel.getInvertedIn();
+            InputStream stdout = boundChannel.getInvertedOut();
 
             return new SshShellHandle() {
                 @Override
@@ -137,22 +160,27 @@ public class MinaSshDriver implements SshDriver {
                 @Override
                 public void resize(int newCols, int newRows) {
                     try {
-                        channel.sendWindowChange(Math.max(20, newCols), Math.max(8, newRows));
+                        boundChannel.sendWindowChange(Math.max(20, newCols), Math.max(8, newRows));
                     } catch (IOException ignored) {}
                 }
 
                 @Override
                 public boolean isOpen() {
-                    return channel.isOpen() && session.isOpen();
+                    return boundChannel.isOpen() && boundSession.isOpen();
                 }
 
                 @Override
                 public void close() {
-                    try { channel.close(false); } catch (Exception ignored) {}
-                    safeCloseSession(session);
+                    try { boundChannel.close(false); } catch (Exception ignored) {}
+                    safeCloseSession(boundSession);
                 }
             };
         } catch (Exception e) {
+            if (channel != null) {
+                try { channel.close(false); } catch (Exception ignored) {}
+            }
+            safeCloseSession(session);
+            if (e instanceof LinkHubException lh) throw lh;
             throw new LinkHubException("SSH_SHELL_ERROR", "Failed to open SSH shell: " + e.getMessage(), e);
         }
     }
@@ -293,17 +321,20 @@ public class MinaSshDriver implements SshDriver {
 
     @Override
     public synchronized int openLocalPortForward(ResolvedEndpoint sshEndpoint, String targetHost, int targetPort) {
-        String tunnelKey = sshEndpoint.profile().id() + "->" + targetHost + ":" + targetPort;
+        String sshId = sshEndpoint.profile().id();
+        String tunnelKey = sshId + "->" + targetHost + ":" + targetPort;
         Integer existingPort = activeForwardPorts.get(tunnelKey);
-        ClientSession existingSession = tunnelSessions.get(sshEndpoint.profile().id());
+        ClientSession existingSession = tunnelSessions.get(sshId);
         if (existingPort != null && existingSession != null && existingSession.isOpen()) {
             return existingPort;
         }
         try {
             ClientSession session = existingSession;
             if (session == null || !session.isOpen()) {
+                safeCloseSession(session);
+                activeForwardPorts.keySet().removeIf(k -> k.startsWith(sshId + "->"));
                 session = openAuthenticatedSession(sshEndpoint, new AtomicReference<>());
-                tunnelSessions.put(sshEndpoint.profile().id(), session);
+                tunnelSessions.put(sshId, session);
             }
             SshdSocketAddress local = new SshdSocketAddress("127.0.0.1", 0);
             SshdSocketAddress remote = new SshdSocketAddress(targetHost, targetPort);
@@ -311,6 +342,8 @@ public class MinaSshDriver implements SshDriver {
             activeForwardPorts.put(tunnelKey, bound.getPort());
             log.info("Opened SSH tunnel {} -> {}:{} on local port {}", sshEndpoint.profile().name(), targetHost, targetPort, bound.getPort());
             return bound.getPort();
+        } catch (LinkHubException e) {
+            throw e;
         } catch (Exception e) {
             throw new LinkHubException("SSH_TUNNEL_ERROR", "Failed to open SSH port forward: " + e.getMessage(), e);
         }
@@ -330,39 +363,112 @@ public class MinaSshDriver implements SshDriver {
 
     private ClientSession openAuthenticatedSession(ResolvedEndpoint endpoint, AtomicReference<String> fingerprintOut) throws Exception {
         int port = endpoint.effectivePort() > 0 ? endpoint.effectivePort() : 22;
+        String hostKeyId = endpoint.effectiveHost().trim().toLowerCase(Locale.ROOT) + ":" + port;
+        AtomicReference<String> mismatchError = new AtomicReference<>();
+
         ClientSession session = sshClient.connect(endpoint.profile().username(), endpoint.effectiveHost(), port)
                 .verify(Duration.ofSeconds(10))
                 .getSession();
 
-        session.setServerKeyVerifier((clientSession, remoteAddress, serverKey) -> {
-            fingerprintOut.set(KeyUtils.getFingerPrint(serverKey));
-            return true;
-        });
+        try {
+            session.setServerKeyVerifier((clientSession, remoteAddress, serverKey) -> {
+                String fp = KeyUtils.getFingerPrint(serverKey);
+                fingerprintOut.set(fp);
+                return verifyOrTrustHostKey(hostKeyId, serverKey, fp, mismatchError);
+            });
 
-        String privateKey = endpoint.secrets().privateKey();
-        if (privateKey != null && !privateKey.isBlank()) {
-            String passphrase = endpoint.secrets().privateKeyPassphrase();
-            FilePasswordProvider passwordProvider = (passphrase != null && !passphrase.isBlank())
-                    ? FilePasswordProvider.of(passphrase)
-                    : FilePasswordProvider.EMPTY;
-            Iterable<KeyPair> keyPairs = SecurityUtils.loadKeyPairIdentities(
-                    (SessionContext) session,
-                    null,
-                    new ByteArrayInputStream(privateKey.getBytes(StandardCharsets.UTF_8)),
-                    passwordProvider
-            );
-            for (KeyPair kp : keyPairs) {
-                session.addPublicKeyIdentity(kp);
+            String privateKey = endpoint.secrets().privateKey();
+            if (privateKey != null && !privateKey.isBlank()) {
+                String passphrase = endpoint.secrets().privateKeyPassphrase();
+                FilePasswordProvider passwordProvider = (passphrase != null && !passphrase.isBlank())
+                        ? FilePasswordProvider.of(passphrase)
+                        : FilePasswordProvider.EMPTY;
+                Iterable<KeyPair> keyPairs = SecurityUtils.loadKeyPairIdentities(
+                        (SessionContext) session,
+                        null,
+                        new ByteArrayInputStream(privateKey.getBytes(StandardCharsets.UTF_8)),
+                        passwordProvider
+                );
+                for (KeyPair kp : keyPairs) {
+                    session.addPublicKeyIdentity(kp);
+                }
             }
-        }
 
-        String password = endpoint.secrets().password();
-        if (password != null && !password.isBlank()) {
-            session.addPasswordIdentity(password);
-        }
+            String password = endpoint.secrets().password();
+            if (password != null && !password.isBlank()) {
+                session.addPasswordIdentity(password);
+            }
 
-        session.auth().verify(Duration.ofSeconds(12));
-        return session;
+            session.auth().verify(Duration.ofSeconds(12));
+            return session;
+        } catch (Exception e) {
+            safeCloseSession(session);
+            if (mismatchError.get() != null) {
+                throw new LinkHubException("SSH_HOST_KEY_MISMATCH", mismatchError.get(), e);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Trust-On-First-Use (TOFU) host key verification persisted to ~/.linkhub/known_hosts (0600).
+     * Rejects connections if a previously trusted server's public key fingerprint changes (MITM defense).
+     */
+    boolean verifyOrTrustHostKey(String hostKeyId, PublicKey serverKey, String fingerprint, AtomicReference<String> mismatchError) {
+        String existing = knownHostFingerprints.get(hostKeyId);
+        if (existing == null) {
+            String keyType = serverKey != null ? KeyUtils.getKeyType(serverKey) : "unknown";
+            knownHostFingerprints.put(hostKeyId, fingerprint);
+            appendKnownHost(hostKeyId, keyType, fingerprint);
+            log.info("TOFU: Trusted new SSH host key for {} ({} {})", hostKeyId, keyType, fingerprint);
+            return true;
+        }
+        if (existing.equals(fingerprint)) {
+            return true;
+        }
+        String msg = "SSH host key mismatch for " + hostKeyId
+                + " — expected " + existing + " but received " + fingerprint
+                + ". Possible MITM attack! Remove the old entry from " + knownHostsFile + " only if the server key was legitimately rotated.";
+        log.error(msg);
+        if (mismatchError != null) {
+            mismatchError.set(msg);
+        }
+        return false;
+    }
+
+    private synchronized void loadKnownHosts() {
+        if (!Files.exists(knownHostsFile)) return;
+        try {
+            for (String line : Files.readAllLines(knownHostsFile, StandardCharsets.UTF_8)) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+                String[] parts = trimmed.split("\\s+");
+                if (parts.length >= 3) {
+                    knownHostFingerprints.put(parts[0].toLowerCase(Locale.ROOT), parts[2]);
+                }
+            }
+        } catch (IOException e) {
+            log.warn("Failed to read known_hosts file {}: {}", knownHostsFile, e.getMessage());
+        }
+    }
+
+    private synchronized void appendKnownHost(String hostKeyId, String keyType, String fingerprint) {
+        try {
+            if (knownHostsFile.getParent() != null) {
+                Files.createDirectories(knownHostsFile.getParent());
+            }
+            String line = hostKeyId + " " + keyType + " " + fingerprint + "\n";
+            Files.writeString(knownHostsFile, line, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            try {
+                Files.setPosixFilePermissions(knownHostsFile, Set.of(
+                        PosixFilePermission.OWNER_READ,
+                        PosixFilePermission.OWNER_WRITE
+                ));
+            } catch (UnsupportedOperationException ignored) {}
+        } catch (IOException e) {
+            log.warn("Failed to persist SSH known_hosts entry: {}", e.getMessage());
+        }
     }
 
     private String execSimple(ClientSession session, String command) throws Exception {

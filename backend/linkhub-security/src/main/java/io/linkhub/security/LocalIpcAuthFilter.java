@@ -8,6 +8,8 @@ import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.net.URI;
+import java.util.Locale;
 import java.util.Set;
 import org.springframework.stereotype.Component;
 
@@ -19,14 +21,8 @@ import org.springframework.stereotype.Component;
 public class LocalIpcAuthFilter implements Filter {
 
     public static final String TOKEN_HEADER = "X-LinkHub-Token";
-    private static final Set<String> ALLOWED_ORIGIN_PREFIXES = Set.of(
-            "http://localhost",
-            "http://127.0.0.1",
-            "https://localhost",
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost"
-    );
+    private static final Set<String> ALLOWED_SCHEMES = Set.of("http", "https", "tauri");
+    private static final Set<String> ALLOWED_HOSTS = Set.of("localhost", "127.0.0.1", "tauri.localhost");
 
     private final IpcSessionTokenService tokenService;
 
@@ -39,6 +35,10 @@ public class LocalIpcAuthFilter implements Filter {
             throws IOException, ServletException {
         HttpServletRequest req = (HttpServletRequest) request;
         HttpServletResponse res = (HttpServletResponse) response;
+
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("X-Frame-Options", "DENY");
+        res.setHeader("Referrer-Policy", "no-referrer");
 
         String origin = req.getHeader("Origin");
         if (origin != null && !isAllowedOrigin(origin)) {
@@ -53,6 +53,7 @@ public class LocalIpcAuthFilter implements Filter {
             res.setHeader("Access-Control-Allow-Credentials", "true");
             res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,PATCH,OPTIONS");
             res.setHeader("Access-Control-Allow-Headers", "Content-Type,X-LinkHub-Token,Authorization");
+            res.setHeader("Vary", "Origin");
         }
 
         if ("OPTIONS".equalsIgnoreCase(req.getMethod())) {
@@ -65,6 +66,8 @@ public class LocalIpcAuthFilter implements Filter {
             chain.doFilter(request, response);
             return;
         }
+
+        res.setHeader("Cache-Control", "no-store");
 
         if ("/api/v1/system/health".equals(path) || "/api/v1/system/dev-bootstrap".equals(path)) {
             chain.doFilter(request, response);
@@ -86,11 +89,33 @@ public class LocalIpcAuthFilter implements Filter {
     }
 
     public static boolean isAllowedOrigin(String origin) {
-        for (String prefix : ALLOWED_ORIGIN_PREFIXES) {
-            if (origin.equals(prefix) || origin.startsWith(prefix + ":")) {
-                return true;
-            }
+        if (origin == null || origin.isBlank()) {
+            return false;
         }
-        return false;
+        try {
+            URI uri = URI.create(origin.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null) {
+                return false;
+            }
+            String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+            String lowerHost = host.toLowerCase(Locale.ROOT);
+            if (!ALLOWED_SCHEMES.contains(lowerScheme) || !ALLOWED_HOSTS.contains(lowerHost)) {
+                return false;
+            }
+            if (uri.getRawUserInfo() != null) {
+                return false;
+            }
+            if ((uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+                    || uri.getRawQuery() != null
+                    || uri.getRawFragment() != null) {
+                return false;
+            }
+            int port = uri.getPort();
+            return port == -1 || (port >= 1 && port <= 65535);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 }

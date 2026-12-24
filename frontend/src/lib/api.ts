@@ -31,6 +31,7 @@ import type {
 let sessionToken: string | null = null;
 let apiBase = '';
 let wsBase = '';
+let initPromise: Promise<void> | null = null;
 
 declare global {
   interface Window {
@@ -55,32 +56,39 @@ export class ApiError extends Error {
 
 export async function initializeClientSession(): Promise<void> {
   if (sessionToken) return;
+  if (initPromise) return initPromise;
 
-  // 1. Desktop Tauri 2 IPC Sidecar handshake (production path)
-  if (window.__TAURI_INTERNALS__?.invoke) {
-    try {
-      const cfg = await window.__TAURI_INTERNALS__.invoke<{
-        base_url: string;
-        ws_url: string;
-        session_token: string;
-      }>('get_backend_config');
-      apiBase = cfg.base_url;
-      wsBase = cfg.ws_url;
-      sessionToken = cfg.session_token;
-      return;
-    } catch {
-      // Fallback to dev proxy bootstrap below
+  initPromise = (async () => {
+    // 1. Desktop Tauri 2 IPC Sidecar handshake (production path)
+    if (window.__TAURI_INTERNALS__?.invoke) {
+      try {
+        const cfg = await window.__TAURI_INTERNALS__.invoke<{
+          base_url: string;
+          ws_url: string;
+          session_token: string;
+        }>('get_backend_config');
+        apiBase = cfg.base_url;
+        wsBase = cfg.ws_url;
+        sessionToken = cfg.session_token;
+        return;
+      } catch {
+        // Fallback to dev proxy bootstrap below
+      }
     }
-  }
 
-  // 2. Local browser dev preview handshake
-  const res = await fetch('/api/v1/system/dev-bootstrap');
-  const json = (await res.json()) as ApiResponse<{ token: string; devMode: boolean }>;
-  if (json.success && json.data?.token) {
-    sessionToken = json.data.token;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    wsBase = `${proto}//${window.location.host}`;
-  }
+    // 2. Local browser dev preview handshake
+    const res = await fetch('/api/v1/system/dev-bootstrap');
+    const json = (await res.json()) as ApiResponse<{ token: string; devMode: boolean }>;
+    if (json.success && json.data?.token) {
+      sessionToken = json.data.token;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsBase = `${proto}//${window.location.host}`;
+    }
+  })().finally(() => {
+    initPromise = null;
+  });
+
+  return initPromise;
 }
 
 export function getWebSocketSshUrl(connectionId: string, cols: number, rows: number): string {
@@ -94,8 +102,23 @@ export function getWebSocketSshUrl(connectionId: string, cols: number, rows: num
   return `${base}/ws/ssh?${params.toString()}`;
 }
 
+async function fetchWithColdStartRetry(url: string, init: RequestInit): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastError = err;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  if (!sessionToken && path !== '/api/v1/system/health') {
+  if (!sessionToken) {
     await initializeClientSession();
   }
   const headers: Record<string, string> = {
@@ -106,7 +129,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers['X-LinkHub-Token'] = sessionToken;
   }
 
-  const response = await fetch(`${apiBase}${path}`, {
+  const response = await fetchWithColdStartRetry(`${apiBase}${path}`, {
     ...init,
     headers,
   });
@@ -317,7 +340,15 @@ export const api = {
     return request<ObjectListResult>(`/api/v1/storage/${connectionId}/objects?${params.toString()}`);
   },
   previewObject: (connectionId: string, bucket: string, key: string) =>
-    request<{ bucket: string; key: string; kind: 'text' | 'image'; size: number; content?: string; base64?: string }>(
+    request<{
+      bucket: string;
+      key: string;
+      kind: 'text' | 'image';
+      mimeType?: string;
+      size: number;
+      content?: string;
+      base64?: string;
+    }>(
       `/api/v1/storage/${connectionId}/object/preview?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}`
     ),
   saveTextObject: (connectionId: string, bucket: string, key: string, content: string, contentType?: string) =>

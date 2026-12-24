@@ -256,7 +256,9 @@ public class TencentCosDriver implements ObjectStorageDriver {
                 : new BasicCOSCredentials(secretId, secretKey);
 
         ClientConfig config = new ClientConfig(new Region(resolveRegion(endpoint)));
-        config.setHttpProtocol(HttpProtocol.https);
+        config.setHttpProtocol(endpoint.profile().sslEnabled() ? HttpProtocol.https : HttpProtocol.http);
+        config.setConnectionTimeout(8_000);
+        config.setSocketTimeout(20_000);
         return new COSClient(cred, config);
     }
 

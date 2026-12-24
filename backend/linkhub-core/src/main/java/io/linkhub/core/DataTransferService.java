@@ -1,5 +1,6 @@
 package io.linkhub.core;
 
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.linkhub.common.enums.DataSourceType;
@@ -35,6 +36,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class DataTransferService {
 
+    private static final int MAX_IMPORT_ROWS = 100_000;
     private static final TypeReference<List<Map<String, Object>>> JSON_LIST_TYPE = new TypeReference<>() {};
 
     private final LinkHubWorkspaceService workspaceService;
@@ -68,8 +70,9 @@ public class DataTransferService {
             OutputStream out
     ) throws IOException {
         ResolvedEndpoint ep = endpointResolver.resolveById(connectionId);
-        String q = ep.profile().type() == DataSourceType.MYSQL || ep.profile().type() == DataSourceType.TIDB ? "`" : "\"";
-        String sql = "SELECT * FROM " + q + tableName.replace(q, q + q) + q;
+        DataSourceType type = ep.profile().type();
+        String quotedTable = quoteIdent(tableName, type);
+        String sql = "SELECT * FROM " + quotedTable;
 
         QueryResult result = workspaceService.executeSql(new QueryExecuteRequest(
                 connectionId, database, schema, sql, Math.max(1, Math.min(maxRows, 100_000)), 0, maskSensitiveData, false, null
@@ -78,8 +81,8 @@ public class DataTransferService {
         String fmt = format == null ? "csv" : format.trim().toLowerCase(Locale.ROOT);
         try (Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
             switch (fmt) {
-                case "json" -> writeJson(result, writer);
-                case "sql" -> writeSqlInserts(result, tableName, q, writer);
+                case "json" -> writeJsonStreaming(result, writer);
+                case "sql" -> writeSqlInserts(result, tableName, type, writer);
                 default -> writeCsv(result, writer);
             }
             writer.flush();
@@ -122,6 +125,9 @@ public class DataTransferService {
             if (list.isEmpty()) {
                 return new DataImportResult(tableName, 0, 0, 0, List.of());
             }
+            if (list.size() > MAX_IMPORT_ROWS) {
+                throw new LinkHubException("IMPORT_LIMIT_EXCEEDED", "Batch import exceeds maximum of " + MAX_IMPORT_ROWS + " rows per file");
+            }
             Set<String> colSet = new LinkedHashSet<>();
             list.forEach(m -> colSet.addAll(m.keySet()));
             columns = new ArrayList<>(colSet);
@@ -132,11 +138,19 @@ public class DataTransferService {
                 rows.add(row);
             }
         } else {
-            List<List<String>> parsed = parseCsv(inputStream);
+            List<List<String>> parsed = parseCsv(inputStream, MAX_IMPORT_ROWS + 1);
             if (parsed.size() < 2) {
                 return new DataImportResult(tableName, 0, 0, 0, List.of());
             }
-            columns = parsed.getFirst().stream().map(String::trim).toList();
+            List<String> rawHeaders = parsed.getFirst();
+            columns = new ArrayList<>(rawHeaders.size());
+            for (int i = 0; i < rawHeaders.size(); i++) {
+                String h = rawHeaders.get(i).trim();
+                if (i == 0 && h.startsWith("\uFEFF")) {
+                    h = h.substring(1).trim();
+                }
+                columns.add(h);
+            }
             rows = new ArrayList<>(parsed.size() - 1);
             for (int i = 1; i < parsed.size(); i++) {
                 List<String> rawRow = parsed.get(i);
@@ -177,27 +191,47 @@ public class DataTransferService {
         }
     }
 
-    private void writeJson(QueryResult result, Writer writer) throws IOException {
-        List<Map<String, Object>> objects = new ArrayList<>(result.rows().size());
-        for (List<Object> row : result.rows()) {
-            Map<String, Object> obj = new java.util.LinkedHashMap<>();
-            for (int i = 0; i < result.columns().size(); i++) {
-                obj.put(result.columns().get(i).label(), i < row.size() ? row.get(i) : null);
+    private void writeJsonStreaming(QueryResult result, Writer writer) throws IOException {
+        try (JsonGenerator gen = objectMapper.getFactory().createGenerator(writer)) {
+            gen.disable(JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+            gen.useDefaultPrettyPrinter();
+            gen.writeStartArray();
+            List<QueryResult.ColumnInfo> cols = result.columns();
+            for (List<Object> row : result.rows()) {
+                gen.writeStartObject();
+                for (int i = 0; i < cols.size(); i++) {
+                    Object val = i < row.size() ? row.get(i) : null;
+                    gen.writePOJOField(cols.get(i).label(), val);
+                }
+                gen.writeEndObject();
             }
-            objects.add(obj);
+            gen.writeEndArray();
+            gen.flush();
         }
-        writer.write(objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(objects));
     }
 
-    private void writeSqlInserts(QueryResult result, String tableName, String q, Writer writer) throws IOException {
+    private void writeSqlInserts(QueryResult result, String tableName, DataSourceType type, Writer writer) throws IOException {
+        String safeTable = quoteIdent(tableName, type);
         String cols = result.columns().stream()
-                .map(c -> q + c.label().replace(q, q + q) + q)
+                .map(c -> quoteIdent(c.label(), type))
                 .collect(Collectors.joining(", "));
-        writer.write("-- LinkHub SQL Dump for " + tableName + " (" + result.rows().size() + " rows)\n");
+        writer.write("-- LinkHub SQL Dump for " + tableName.replace("\r", "").replace("\n", "") + " (" + result.rows().size() + " rows)\n");
         for (List<Object> row : result.rows()) {
             String vals = row.stream().map(this::formatSqlLiteral).collect(Collectors.joining(", "));
-            writer.write("INSERT INTO " + q + tableName + q + " (" + cols + ") VALUES (" + vals + ");\n");
+            writer.write("INSERT INTO " + safeTable + " (" + cols + ") VALUES (" + vals + ");\n");
         }
+    }
+
+    private String quoteIdent(String ident, DataSourceType type) {
+        if (ident == null || ident.isBlank()) {
+            throw new LinkHubException("INVALID_IDENTIFIER", "Table or column identifier cannot be empty");
+        }
+        if (type == DataSourceType.SQLSERVER) {
+            return "[" + ident.replace("]", "]]") + "]";
+        }
+        String q = (type == DataSourceType.MYSQL || type == DataSourceType.TIDB
+                || type == DataSourceType.OCEANBASE || type == DataSourceType.CLICKHOUSE) ? "`" : "\"";
+        return q + ident.replace(q, q + q) + q;
     }
 
     private String formatSqlLiteral(Object v) {
@@ -213,47 +247,64 @@ public class DataTransferService {
         return s;
     }
 
-    private List<List<String>> parseCsv(InputStream in) throws IOException {
+    /**
+     * RFC-4180 streaming CSV parser supporting embedded newlines inside quoted fields,
+     * escaped double quotes (""), and row count caps.
+     */
+    private List<List<String>> parseCsv(InputStream in, int maxRecords) throws IOException {
         List<List<String>> records = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) continue;
-                records.add(splitCsvLine(line));
+            List<String> currentRow = new ArrayList<>();
+            StringBuilder field = new StringBuilder();
+            boolean inQuotes = false;
+            int ch;
+            while ((ch = reader.read()) != -1) {
+                char c = (char) ch;
+                if (inQuotes) {
+                    if (c == '"') {
+                        reader.mark(1);
+                        int next = reader.read();
+                        if (next == '"') {
+                            field.append('"');
+                        } else {
+                            inQuotes = false;
+                            if (next != -1) reader.reset();
+                        }
+                    } else {
+                        field.append(c);
+                    }
+                } else {
+                    if (c == '"' && field.isEmpty()) {
+                        inQuotes = true;
+                    } else if (c == ',') {
+                        currentRow.add(field.toString());
+                        field.setLength(0);
+                    } else if (c == '\r' || c == '\n') {
+                        if (c == '\r') {
+                            reader.mark(1);
+                            int next = reader.read();
+                            if (next != '\n' && next != -1) reader.reset();
+                        }
+                        if (!field.isEmpty() || !currentRow.isEmpty()) {
+                            currentRow.add(field.toString());
+                            field.setLength(0);
+                            records.add(currentRow);
+                            currentRow = new ArrayList<>();
+                            if (records.size() > maxRecords) {
+                                throw new LinkHubException("IMPORT_LIMIT_EXCEEDED",
+                                        "CSV import exceeds maximum of " + MAX_IMPORT_ROWS + " rows per file");
+                            }
+                        }
+                    } else {
+                        field.append(c);
+                    }
+                }
+            }
+            if (!field.isEmpty() || !currentRow.isEmpty()) {
+                currentRow.add(field.toString());
+                records.add(currentRow);
             }
         }
         return records;
-    }
-
-    private List<String> splitCsvLine(String line) {
-        List<String> fields = new ArrayList<>();
-        StringBuilder cur = new StringBuilder();
-        boolean inQuotes = false;
-        for (int i = 0; i < line.length(); i++) {
-            char c = line.charAt(i);
-            if (inQuotes) {
-                if (c == '"') {
-                    if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
-                        cur.append('"');
-                        i++;
-                    } else {
-                        inQuotes = false;
-                    }
-                } else {
-                    cur.append(c);
-                }
-            } else {
-                if (c == '"') {
-                    inQuotes = true;
-                } else if (c == ',') {
-                    fields.add(cur.toString());
-                    cur.setLength(0);
-                } else {
-                    cur.append(c);
-                }
-            }
-        }
-        fields.add(cur.toString());
-        return fields;
     }
 }

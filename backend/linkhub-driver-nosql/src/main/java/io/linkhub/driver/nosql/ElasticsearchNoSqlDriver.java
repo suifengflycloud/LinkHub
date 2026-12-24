@@ -146,12 +146,31 @@ public class ElasticsearchNoSqlDriver implements NoSqlDriver {
             path = firstLine.startsWith("/") ? firstLine : "/" + firstLine;
         }
 
+        if (endpoint.profile().readOnly() && !isReadOnlyEsRequest(method, path)) {
+            throw new LinkHubException("READ_ONLY_BLOCKED",
+                    "Elasticsearch " + method + " " + path + " is blocked while Read-Only mode is active.");
+        }
+
         JsonNode res = send(endpoint, method, path, body);
         try {
             return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(res);
         } catch (Exception e) {
             return res.toString();
         }
+    }
+
+    private boolean isReadOnlyEsRequest(String method, String path) {
+        if ("GET".equals(method) || "HEAD".equals(method)) return true;
+        if ("POST".equals(method)) {
+            String cleanPath = path.contains("?") ? path.substring(0, path.indexOf('?')) : path;
+            return cleanPath.endsWith("/_search")
+                    || cleanPath.endsWith("/_msearch")
+                    || cleanPath.endsWith("/_count")
+                    || cleanPath.endsWith("/_explain")
+                    || cleanPath.endsWith("/_analyze")
+                    || cleanPath.endsWith("/_validate/query");
+        }
+        return false;
     }
 
     @Override
@@ -169,12 +188,19 @@ public class ElasticsearchNoSqlDriver implements NoSqlDriver {
 
     private JsonNode send(ResolvedEndpoint endpoint, String method, String path, String body) {
         try {
+            if (path == null || !path.startsWith("/") || path.startsWith("//") || path.contains("\r") || path.contains("\n")) {
+                throw new LinkHubException("ES_INVALID_PATH", "Invalid Elasticsearch request path");
+            }
             String scheme = endpoint.profile().sslEnabled() ? "https" : "http";
             int port = endpoint.effectivePort() > 0 ? endpoint.effectivePort() : 9200;
-            String url = scheme + "://" + endpoint.effectiveHost() + ":" + port + path;
+            String expectedHost = endpoint.effectiveHost();
+            URI uri = URI.create(scheme + "://" + expectedHost + ":" + port + path);
+            if (!expectedHost.equalsIgnoreCase(uri.getHost()) || uri.getRawUserInfo() != null) {
+                throw new LinkHubException("ES_INVALID_PATH", "Elasticsearch request path attempted host override");
+            }
 
             HttpRequest.Builder req = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
+                    .uri(uri)
                     .timeout(Duration.ofSeconds(20))
                     .header("Accept", "application/json");
 

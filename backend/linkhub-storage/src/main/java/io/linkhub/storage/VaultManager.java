@@ -19,6 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Coordinates the encrypted credential vault lifecycle:
@@ -33,11 +34,13 @@ public class VaultManager {
     private static final String VERIFY_AAD = "vault:sentinel";
 
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate txTemplate;
     private final CryptoVaultService crypto;
     private final Path localKeyFile;
 
-    public VaultManager(JdbcTemplate jdbc, CryptoVaultService crypto, Path linkhubDataDir) {
+    public VaultManager(JdbcTemplate jdbc, TransactionTemplate txTemplate, CryptoVaultService crypto, Path linkhubDataDir) {
         this.jdbc = jdbc;
+        this.txTemplate = txTemplate;
         this.crypto = crypto;
         this.localKeyFile = linkhubDataDir.resolve(".vault.key");
     }
@@ -57,8 +60,11 @@ public class VaultManager {
         if (!customPass && Files.exists(localKeyFile)) {
             try {
                 byte[] keyBytes = Base64.getDecoder().decode(Files.readString(localKeyFile).trim());
-                verifyAndUnlock(keyBytes, meta, false);
-                Arrays.fill(keyBytes, (byte) 0);
+                try {
+                    verifyAndUnlock(keyBytes, meta, false);
+                } finally {
+                    Arrays.fill(keyBytes, (byte) 0);
+                }
             } catch (Exception e) {
                 log.warn("Could not auto-unlock local vault key: {}", e.getMessage());
             }
@@ -122,99 +128,113 @@ public class VaultManager {
     }
 
     public synchronized VaultStatus unlock(char[] passphrase) {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM vault_meta WHERE id = 1");
-        if (rows.isEmpty()) {
-            initializeDefaultLocalVault();
-            return getStatus();
-        }
-        Map<String, Object> meta = rows.getFirst();
-        boolean customPass = ((Number) meta.get("custom_passphrase")).intValue() == 1;
-        if (!customPass) {
-            if (!Files.exists(localKeyFile)) {
-                throw new LinkHubException("VAULT_KEY_MISSING", "Local vault key file is missing");
-            }
-            try {
-                byte[] key = Base64.getDecoder().decode(Files.readString(localKeyFile).trim());
-                try {
-                    verifyAndUnlock(key, meta, false);
-                } finally {
-                    Arrays.fill(key, (byte) 0);
-                }
-                return getStatus();
-            } catch (IOException e) {
-                throw new LinkHubException("VAULT_UNLOCK_FAILED", "Failed to read local vault key", e);
-            }
-        }
-
-        if (passphrase == null || passphrase.length == 0) {
-            throw new LinkHubException("VAULT_PASSPHRASE_REQUIRED", "Master passphrase is required to unlock vault");
-        }
-        byte[] salt = Base64.getDecoder().decode((String) meta.get("salt_b64"));
-        byte[] derived = crypto.deriveKey(passphrase, salt);
         try {
-            verifyAndUnlock(derived, meta, true);
+            List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM vault_meta WHERE id = 1");
+            if (rows.isEmpty()) {
+                initializeDefaultLocalVault();
+                return getStatus();
+            }
+            Map<String, Object> meta = rows.getFirst();
+            boolean customPass = ((Number) meta.get("custom_passphrase")).intValue() == 1;
+            if (!customPass) {
+                if (!Files.exists(localKeyFile)) {
+                    throw new LinkHubException("VAULT_KEY_MISSING", "Local vault key file is missing");
+                }
+                try {
+                    byte[] key = Base64.getDecoder().decode(Files.readString(localKeyFile).trim());
+                    try {
+                        verifyAndUnlock(key, meta, false);
+                    } finally {
+                        Arrays.fill(key, (byte) 0);
+                    }
+                    return getStatus();
+                } catch (IOException e) {
+                    throw new LinkHubException("VAULT_UNLOCK_FAILED", "Failed to read local vault key", e);
+                }
+            }
+
+            if (passphrase == null || passphrase.length == 0) {
+                throw new LinkHubException("VAULT_PASSPHRASE_REQUIRED", "Master passphrase is required to unlock vault");
+            }
+            byte[] salt = Base64.getDecoder().decode((String) meta.get("salt_b64"));
+            byte[] derived = crypto.deriveKey(passphrase, salt);
+            try {
+                verifyAndUnlock(derived, meta, true);
+            } finally {
+                Arrays.fill(derived, (byte) 0);
+            }
+            return getStatus();
         } finally {
-            Arrays.fill(derived, (byte) 0);
-            Arrays.fill(passphrase, '\0');
+            if (passphrase != null) {
+                Arrays.fill(passphrase, '\0');
+            }
         }
-        return getStatus();
     }
 
     public synchronized VaultStatus setMasterPassphrase(char[] newPassphrase, int autoLockMinutes) {
-        if (!crypto.isUnlocked()) {
-            throw new LinkHubException("VAULT_LOCKED", "Unlock the vault before setting a master passphrase");
-        }
-        if (newPassphrase == null || newPassphrase.length < 6) {
-            throw new LinkHubException("WEAK_PASSPHRASE", "Master passphrase must be at least 6 characters");
-        }
-
-        byte[] newSalt = crypto.generateSalt();
-        byte[] newKey = crypto.deriveKey(newPassphrase, newSalt);
         try {
-            // Re-encrypt all existing credentials under the new Argon2id-derived master key
-            List<Map<String, Object>> entries = jdbc.queryForList(
-                    "SELECT connection_id, field_name, ciphertext_b64, iv_b64 FROM credential_vault"
-            );
-            String now = Instant.now().toString();
-            for (Map<String, Object> row : entries) {
-                String connId = (String) row.get("connection_id");
-                String field = (String) row.get("field_name");
-                String aad = connId + ":" + field;
-                String plaintext = crypto.decrypt((String) row.get("ciphertext_b64"), (String) row.get("iv_b64"), aad);
-                CryptoVaultService.EncryptedPayload reEncrypted = crypto.encryptWithKey(plaintext, aad, newKey);
-                jdbc.update("""
-                        UPDATE credential_vault SET ciphertext_b64 = ?, iv_b64 = ?, updated_at = ?
-                        WHERE connection_id = ? AND field_name = ?
-                        """,
-                        reEncrypted.ciphertextB64(), reEncrypted.ivB64(), now, connId, field
-                );
+            if (!crypto.isUnlocked()) {
+                throw new LinkHubException("VAULT_LOCKED", "Unlock the vault before setting a master passphrase");
+            }
+            if (newPassphrase == null || newPassphrase.length < 6) {
+                throw new LinkHubException("WEAK_PASSPHRASE", "Master passphrase must be at least 6 characters");
             }
 
-            CryptoVaultService.EncryptedPayload sentinel = crypto.encryptWithKey(VERIFY_SENTINEL, VERIFY_AAD, newKey);
-            jdbc.update("""
-                    UPDATE vault_meta
-                    SET salt_b64 = ?, verify_ciphertext_b64 = ?, verify_iv_b64 = ?,
-                        custom_passphrase = 1, auto_lock_minutes = ?, updated_at = ?
-                    WHERE id = 1
-                    """,
-                    Base64.getEncoder().encodeToString(newSalt),
-                    sentinel.ciphertextB64(),
-                    sentinel.ivB64(),
-                    Math.max(1, autoLockMinutes),
-                    now
-            );
-            crypto.setAutoLockMinutes(Math.max(1, autoLockMinutes));
-            crypto.unlockWithRawKey(newKey, true);
-
+            byte[] newSalt = crypto.generateSalt();
+            byte[] newKey = crypto.deriveKey(newPassphrase, newSalt);
+            int safeAutoLock = Math.max(1, autoLockMinutes);
             try {
-                Files.deleteIfExists(localKeyFile);
-            } catch (IOException ignored) {
-                // Best effort removal of local key file once user passphrase is active
+                // Atomically re-encrypt all stored credentials and update vault_meta inside one SQLite transaction
+                txTemplate.executeWithoutResult(status -> {
+                    List<Map<String, Object>> entries = jdbc.queryForList(
+                            "SELECT connection_id, field_name, ciphertext_b64, iv_b64 FROM credential_vault"
+                    );
+                    String now = Instant.now().toString();
+                    for (Map<String, Object> row : entries) {
+                        String connId = (String) row.get("connection_id");
+                        String field = (String) row.get("field_name");
+                        String aad = connId + ":" + field;
+                        String plaintext = crypto.decrypt((String) row.get("ciphertext_b64"), (String) row.get("iv_b64"), aad);
+                        CryptoVaultService.EncryptedPayload reEncrypted = crypto.encryptWithKey(plaintext, aad, newKey);
+                        jdbc.update("""
+                                UPDATE credential_vault SET ciphertext_b64 = ?, iv_b64 = ?, updated_at = ?
+                                WHERE connection_id = ? AND field_name = ?
+                                """,
+                                reEncrypted.ciphertextB64(), reEncrypted.ivB64(), now, connId, field
+                        );
+                    }
+
+                    CryptoVaultService.EncryptedPayload sentinel = crypto.encryptWithKey(VERIFY_SENTINEL, VERIFY_AAD, newKey);
+                    jdbc.update("""
+                            UPDATE vault_meta
+                            SET salt_b64 = ?, verify_ciphertext_b64 = ?, verify_iv_b64 = ?,
+                                custom_passphrase = 1, auto_lock_minutes = ?, updated_at = ?
+                            WHERE id = 1
+                            """,
+                            Base64.getEncoder().encodeToString(newSalt),
+                            sentinel.ciphertextB64(),
+                            sentinel.ivB64(),
+                            safeAutoLock,
+                            now
+                    );
+                });
+
+                crypto.setAutoLockMinutes(safeAutoLock);
+                crypto.unlockWithRawKey(newKey, true);
+
+                try {
+                    Files.deleteIfExists(localKeyFile);
+                } catch (IOException ignored) {
+                    // Best effort removal of local key file once user passphrase is active
+                }
+                return getStatus();
+            } finally {
+                Arrays.fill(newKey, (byte) 0);
             }
-            return getStatus();
         } finally {
-            Arrays.fill(newKey, (byte) 0);
-            Arrays.fill(newPassphrase, '\0');
+            if (newPassphrase != null) {
+                Arrays.fill(newPassphrase, '\0');
+            }
         }
     }
 

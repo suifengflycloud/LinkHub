@@ -104,8 +104,9 @@ public class SystemSecurityController {
 
     @PostMapping("/vault/passphrase")
     public ApiResponse<VaultStatus> setPassphrase(@RequestBody Map<String, Object> body) {
-        String pass = String.valueOf(body.getOrDefault("passphrase", ""));
-        int autoLock = body.get("autoLockMinutes") instanceof Number n ? n.intValue() : 30;
+        Object rawPass = body == null ? null : body.get("passphrase");
+        String pass = rawPass instanceof String s ? s : "";
+        int autoLock = (body != null && body.get("autoLockMinutes") instanceof Number n) ? n.intValue() : 30;
         return ApiResponse.ok(vaultManager.setMasterPassphrase(pass.toCharArray(), autoLock),
                 "Master passphrase enabled with Argon2id + AES-256-GCM");
     }

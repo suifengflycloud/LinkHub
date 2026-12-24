@@ -40,6 +40,7 @@ export function ObjectStorageWorkbench({ tab }: { tab: WorkspaceTab }) {
     bucket: string;
     key: string;
     kind: 'text' | 'image';
+    mimeType?: string;
     content?: string;
     base64?: string;
   } | null>(null);
@@ -48,13 +49,15 @@ export function ObjectStorageWorkbench({ tab }: { tab: WorkspaceTab }) {
   const [presignModal, setPresignModal] = useState<PresignedUrlResult | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  const loadBuckets = async () => {
+  const loadBuckets = async (resetSelection = false) => {
     setLoadingBuckets(true);
     try {
       const list = await api.listObjectBuckets(tab.connectionId);
       setBuckets(list);
-      if (list.length > 0 && !selectedBucket) {
+      if (list.length > 0 && (resetSelection || !selectedBucket)) {
         setSelectedBucket(list[0].name);
+      } else if (list.length === 0) {
+        setSelectedBucket('');
       }
     } catch (e) {
       notify('error', e instanceof Error ? e.message : 'Failed to load buckets');
@@ -80,7 +83,10 @@ export function ObjectStorageWorkbench({ tab }: { tab: WorkspaceTab }) {
   };
 
   useEffect(() => {
-    loadBuckets();
+    setSelectedBucket('');
+    setPrefix('');
+    setEntries([]);
+    loadBuckets(true);
   }, [tab.connectionId]);
 
   useEffect(() => {
@@ -232,7 +238,7 @@ export function ObjectStorageWorkbench({ tab }: { tab: WorkspaceTab }) {
               Buckets ({buckets.length})
             </span>
             <div className="flex items-center gap-0.5">
-              <button onClick={loadBuckets} className="lh-btn !h-[22px] !px-1.5" title="Refresh Buckets">
+              <button onClick={() => loadBuckets()} className="lh-btn !h-[22px] !px-1.5" title="Refresh Buckets">
                 <RefreshCw size={11} className={loadingBuckets ? 'animate-spin' : ''} />
               </button>
               <button onClick={handleCreateBucket} className="lh-btn !h-[22px] !px-1.5" title="Create Bucket">
@@ -423,7 +429,7 @@ export function ObjectStorageWorkbench({ tab }: { tab: WorkspaceTab }) {
               {preview.kind === 'image' && preview.base64 ? (
                 <div className="h-full flex items-center justify-center p-6">
                   <img
-                    src={`data:image/*;base64,${preview.base64}`}
+                    src={`data:${preview.mimeType || 'image/png'};base64,${preview.base64}`}
                     alt={preview.key}
                     className="max-w-full max-h-full rounded-lg border"
                     style={{ borderColor: 'var(--border-subtle)' }}

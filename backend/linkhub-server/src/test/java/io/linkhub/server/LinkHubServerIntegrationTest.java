@@ -160,4 +160,42 @@ class LinkHubServerIntegrationTest {
         assertEquals(1, importRes.insertedRows());
         assertTrue(auditLogRepository.verifyChainIntegrity());
     }
+
+    @Test
+    void securityHardeningAndAuditFixesRegressionTest() throws Exception {
+        ConnectionProfile devDemo = workspaceService.listConnections().stream()
+                .filter(c -> !c.readOnly())
+                .findFirst()
+                .orElseThrow();
+
+        // 1. EXPLAIN must block write/chained statements
+        assertThrows(SecurityGuardException.class, () -> explainAnalyzerService.analyzeExplain(
+                new QueryExecuteRequest(devDemo.id(), "main", null, "SELECT 1; DROP TABLE users", 10, 0, false, false, null)
+        ));
+
+        // 2. Content-Disposition filename sanitization prevents CRLF / quote / path traversal injection
+        String sanitized = io.linkhub.server.controller.DataTransferController.sanitizeExportFilename(
+                "../../users\"\r\nX-Injected: evil"
+        );
+        assertFalse(sanitized.contains("\r"));
+        assertFalse(sanitized.contains("\n"));
+        assertFalse(sanitized.contains("\""));
+        assertFalse(sanitized.contains("/"));
+        assertFalse(sanitized.startsWith("."));
+
+        // 3. Streaming JSON export + UTF-8 BOM & RFC-4180 multi-line quoted CSV import
+        ByteArrayOutputStream jsonOut = new ByteArrayOutputStream();
+        dataTransferService.exportTable(devDemo.id(), "main", null, "products", "json", 20, false, jsonOut);
+        String jsonStr = jsonOut.toString(StandardCharsets.UTF_8).trim();
+        assertTrue(jsonStr.startsWith("[") && jsonStr.endsWith("]"));
+
+        String bomMultilineCsv = "\uFEFFsku,name,category,unit_price,stock_qty,rating,updated_at\r\n"
+                + "SKU-BOM-01,\"Multi-Line\nQuoted \"\"Pro\"\" Hub\",Hardware,199.00,15,4.95,2026-12-24T12:00:00Z\r\n";
+        var bomImport = dataTransferService.importData(
+                devDemo.id(), "main", null, "products", "csv",
+                new ByteArrayInputStream(bomMultilineCsv.getBytes(StandardCharsets.UTF_8))
+        );
+        assertEquals(1, bomImport.insertedRows());
+        assertTrue(auditLogRepository.verifyChainIntegrity());
+    }
 }

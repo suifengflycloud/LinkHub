@@ -10,6 +10,10 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import org.springframework.stereotype.Service;
 
 /**
@@ -37,16 +41,35 @@ public class ErDiagramService {
                 .limit(80)
                 .toList();
 
-        List<TableDetails> allDetails = new ArrayList<>();
+        List<TableDetails> allDetails = new ArrayList<>(onlyTables.size());
         Map<String, Integer> relationDegree = new HashMap<>();
         List<ErDiagramModel.ErRelationEdge> edges = new ArrayList<>();
 
-        for (DatabaseObjectSummary tbl : onlyTables) {
-            try {
-                TableDetails details = driver.getTableDetails(endpoint, database, schema, tbl.name());
-                allDetails.add(details);
-                relationDegree.putIfAbsent(details.tableName(), 0);
-            } catch (Exception ignored) {}
+        int maxConcurrency = endpoint.profile().type() == io.linkhub.common.enums.DataSourceType.SQLITE ? 2 : 5;
+        Semaphore permits = new Semaphore(maxConcurrency);
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<TableDetails>> futures = new ArrayList<>(onlyTables.size());
+            for (DatabaseObjectSummary tbl : onlyTables) {
+                futures.add(executor.submit(() -> {
+                    permits.acquire();
+                    try {
+                        return driver.getTableDetails(endpoint, database, schema, tbl.name());
+                    } catch (Exception ignored) {
+                        return null;
+                    } finally {
+                        permits.release();
+                    }
+                }));
+            }
+            for (Future<TableDetails> future : futures) {
+                try {
+                    TableDetails details = future.get();
+                    if (details != null) {
+                        allDetails.add(details);
+                        relationDegree.putIfAbsent(details.tableName(), 0);
+                    }
+                } catch (Exception ignored) {}
+            }
         }
 
         int edgeSeq = 1;

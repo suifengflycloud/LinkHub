@@ -18,6 +18,12 @@ public class WebSocketConfig implements WebSocketConfigurer {
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
         registry.addHandler(sshWebSocketHandler, "/ws/ssh")
-                .setAllowedOriginPatterns("http://localhost:*", "http://127.0.0.1:*", "tauri://localhost", "http://tauri.localhost");
+                .setAllowedOriginPatterns(
+                        "http://localhost:*",
+                        "http://127.0.0.1:*",
+                        "tauri://localhost",
+                        "http://tauri.localhost",
+                        "https://tauri.localhost"
+                );
     }
 }

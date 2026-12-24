@@ -141,10 +141,12 @@ jobs:
 
       - name: Sync Tauri app version from tag or input
         shell: python
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           import json, os, re
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          input_ver = "${{ inputs.version }}".strip()
+          input_ver = os.environ.get("INPUT_VERSION", "").strip()
           raw_ver = input_ver or (ref_name[1:] if ref_name.startswith("v") else "")
           if raw_ver:
               clean_ver = re.sub(r"[^0-9A-Za-z.\-+]", "", raw_ver)
@@ -171,7 +173,7 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
-          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }}
+          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }} --config '{"build":{"beforeBuildCommand":""}}'
 
       - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v4
@@ -196,11 +198,14 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            TAG="v${{ inputs.version }}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            CLEAN_VER="${INPUT_VERSION#v}"
+            TAG="v${CLEAN_VER}"
           else
             TAG="v0.2.0-manual-${GITHUB_RUN_NUMBER}"
           fi
@@ -215,8 +220,8 @@ jobs:
           draft: false
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           files: |
-            release-assets/*.dmg
-            release-assets/*.exe
-            release-assets/*.msi
-            release-assets/*.AppImage
-            release-assets/*.deb
+            release-assets/**/*.dmg
+            release-assets/**/*.exe
+            release-assets/**/*.msi
+            release-assets/**/*.AppImage
+            release-assets/**/*.deb

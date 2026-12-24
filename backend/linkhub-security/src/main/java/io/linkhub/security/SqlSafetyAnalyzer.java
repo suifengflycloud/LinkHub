@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.Statements;
@@ -27,10 +28,16 @@ import org.springframework.stereotype.Service;
 /**
  * AST-based SQL Safety Guardrail powered by JSqlParser.
  * Prevents catastrophic production mistakes such as DELETE/UPDATE without WHERE,
- * accidental DROP/TRUNCATE, or writes on Read-Only connections.
+ * accidental DROP/TRUNCATE, writable CTEs, chained DML/DDL, or writes on Read-Only connections.
  */
 @Service
 public class SqlSafetyAnalyzer {
+
+    private static final Pattern MUTATING_KEYWORD_PATTERN = Pattern.compile(
+            "(?i)\\b(DELETE|UPDATE|INSERT|DROP|TRUNCATE|ALTER|CREATE|MERGE|GRANT|REVOKE|EXEC|EXECUTE|CALL|COPY|ATTACH|DETACH|REPLACE|VACUUM|REINDEX)\\b"
+    );
+    private static final Pattern CRITICAL_DDL_PATTERN = Pattern.compile("(?i)\\b(DROP|TRUNCATE)\\b");
+    private static final Pattern DELETE_UPDATE_PATTERN = Pattern.compile("(?i)\\b(DELETE|UPDATE)\\b");
 
     public SqlSafetyReport analyze(String sql, EnvironmentTag env, boolean readOnly) {
         List<String> warnings = new ArrayList<>();
@@ -59,8 +66,16 @@ public class SqlSafetyAnalyzer {
                     // Best-effort table extraction
                 }
 
-                if (stmt instanceof Select) {
+                if (stmt instanceof Select select) {
                     if (primaryType.equals("UNKNOWN")) primaryType = "SELECT";
+                    // Guard against writable CTEs (e.g. PostgreSQL WITH d AS (DELETE FROM ...))
+                    String sanitizedSelect = stripCommentsAndLiterals(select.toString());
+                    if (MUTATING_KEYWORD_PATTERN.matcher(sanitizedSelect).find()) {
+                        writeOp = true;
+                        primaryType = "WRITABLE_CTE";
+                        highestRisk = maxRisk(highestRisk, SqlRiskLevel.HIGH);
+                        warnings.add("Detected data-modifying operation embedded inside a SELECT/CTE statement.");
+                    }
                 } else if (stmt instanceof Insert) {
                     writeOp = true;
                     primaryType = "INSERT";
@@ -104,39 +119,62 @@ public class SqlSafetyAnalyzer {
                     primaryType = "CREATE";
                     highestRisk = maxRisk(highestRisk, SqlRiskLevel.MEDIUM);
                 } else {
+                    String stmtText = stmt.toString();
                     String upper = stmt.getClass().getSimpleName().toUpperCase(Locale.ROOT);
                     primaryType = upper;
-                    if (!isReadOnlyKeyword(trimmed)) {
+                    if (!isPureReadOnlyStatement(stmtText)) {
                         writeOp = true;
                         highestRisk = maxRisk(highestRisk, SqlRiskLevel.MEDIUM);
                     }
                 }
             }
         } catch (Exception parseFailure) {
-            // Fallback lexical classification for vendor-specific dialect syntax (PRAGMA, EXPLAIN, SHOW, etc.)
-            String upper = stripLeadingComments(trimmed).toUpperCase(Locale.ROOT);
-            if (upper.startsWith("SELECT") || upper.startsWith("SHOW") || upper.startsWith("DESCRIBE")
-                    || upper.startsWith("DESC ") || upper.startsWith("EXPLAIN") || upper.startsWith("PRAGMA")
-                    || upper.startsWith("WITH")) {
-                primaryType = upper.split("\\s+")[0];
-            } else if (upper.startsWith("DROP") || upper.startsWith("TRUNCATE")) {
-                writeOp = true;
-                primaryType = upper.split("\\s+")[0];
-                highestRisk = SqlRiskLevel.CRITICAL;
-                warnings.add("CRITICAL: Destructive DDL command detected.");
-            } else if (upper.startsWith("DELETE") || upper.startsWith("UPDATE")) {
-                writeOp = true;
-                primaryType = upper.split("\\s+")[0];
-                if (!upper.contains(" WHERE ")) {
-                    highestRisk = SqlRiskLevel.CRITICAL;
-                    warnings.add("CRITICAL: " + primaryType + " without WHERE clause detected.");
+            // Fallback lexical classification for vendor-specific dialect syntax (PRAGMA, EXPLAIN, SHOW, writable CTEs, etc.)
+            String sanitized = stripCommentsAndLiterals(trimmed);
+            String[] segments = sanitized.split(";");
+            int nonEmptySegments = 0;
+            for (String rawSeg : segments) {
+                String seg = rawSeg.trim();
+                if (seg.isEmpty()) continue;
+                nonEmptySegments++;
+                String upper = seg.toUpperCase(Locale.ROOT);
+                String firstWord = upper.split("\\s+")[0];
+
+                boolean hasMutating = MUTATING_KEYWORD_PATTERN.matcher(seg).find();
+                boolean startsReadOnly = isReadOnlyPrefix(upper);
+
+                if (startsReadOnly && !hasMutating) {
+                    if (primaryType.equals("UNKNOWN")) primaryType = firstWord;
+                    // Guard against PRAGMA mutations like PRAGMA journal_mode = DELETE
+                    if ("PRAGMA".equals(firstWord) && seg.contains("=")) {
+                        writeOp = true;
+                        highestRisk = maxRisk(highestRisk, SqlRiskLevel.MEDIUM);
+                        warnings.add("PRAGMA assignment modifies database connection/file settings.");
+                    }
+                } else if (CRITICAL_DDL_PATTERN.matcher(seg).find()) {
+                    writeOp = true;
+                    primaryType = upper.startsWith("DROP") ? "DROP" : upper.startsWith("TRUNCATE") ? "TRUNCATE" : firstWord;
+                    highestRisk = maxRisk(highestRisk, SqlRiskLevel.CRITICAL);
+                    warnings.add("CRITICAL: Destructive DDL command detected.");
+                } else if (DELETE_UPDATE_PATTERN.matcher(seg).find()) {
+                    writeOp = true;
+                    primaryType = upper.startsWith("WITH") ? "WRITABLE_CTE" : firstWord;
+                    if (!upper.contains(" WHERE ")) {
+                        highestRisk = maxRisk(highestRisk, SqlRiskLevel.CRITICAL);
+                        warnings.add("CRITICAL: " + primaryType + " without WHERE clause detected.");
+                    } else {
+                        highestRisk = maxRisk(highestRisk, SqlRiskLevel.HIGH);
+                        warnings.add("Mutating " + primaryType + " operation detected.");
+                    }
                 } else {
-                    highestRisk = SqlRiskLevel.HIGH;
+                    writeOp = true;
+                    primaryType = firstWord;
+                    highestRisk = maxRisk(highestRisk, SqlRiskLevel.MEDIUM);
                 }
-            } else {
-                writeOp = true;
-                primaryType = upper.split("\\s+")[0];
-                highestRisk = SqlRiskLevel.MEDIUM;
+            }
+            if (nonEmptySegments > 1) {
+                warnings.add("Detected " + nonEmptySegments + " chained statements in fallback lexical analysis.");
+                highestRisk = maxRisk(highestRisk, SqlRiskLevel.MEDIUM);
             }
         }
 
@@ -162,28 +200,67 @@ public class SqlSafetyAnalyzer {
         );
     }
 
-    private boolean isReadOnlyKeyword(String sql) {
-        String upper = stripLeadingComments(sql).toUpperCase(Locale.ROOT);
+    private boolean isPureReadOnlyStatement(String stmtSql) {
+        String sanitized = stripCommentsAndLiterals(stmtSql).trim();
+        if (sanitized.isEmpty()) return true;
+        String upper = sanitized.toUpperCase(Locale.ROOT);
+        if (!isReadOnlyPrefix(upper)) return false;
+        if (upper.startsWith("PRAGMA") && sanitized.contains("=")) return false;
+        return !MUTATING_KEYWORD_PATTERN.matcher(sanitized).find();
+    }
+
+    private boolean isReadOnlyPrefix(String upper) {
         return upper.startsWith("SELECT")
                 || upper.startsWith("SHOW")
                 || upper.startsWith("EXPLAIN")
                 || upper.startsWith("DESCRIBE")
+                || upper.startsWith("DESC ")
+                || upper.equals("DESC")
                 || upper.startsWith("PRAGMA")
                 || upper.startsWith("WITH");
     }
 
-    private String stripLeadingComments(String sql) {
-        String s = sql.trim();
-        while (s.startsWith("--") || s.startsWith("/*")) {
-            if (s.startsWith("--")) {
-                int nl = s.indexOf('\n');
-                s = nl >= 0 ? s.substring(nl + 1).trim() : "";
+    /**
+     * Strips SQL comments (-- ... and /* ... *&#47;) and single/double-quoted string literals
+     * so lexical keyword detection cannot be fooled by comments or false-positive on string values.
+     */
+    private String stripCommentsAndLiterals(String sql) {
+        StringBuilder out = new StringBuilder(sql.length());
+        int len = sql.length();
+        int i = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n') i++;
+                out.append(' ');
+            } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = Math.min(len, i + 2);
+                out.append(' ');
+            } else if (c == '\'' || c == '"') {
+                char quote = c;
+                i++;
+                while (i < len) {
+                    if (sql.charAt(i) == quote) {
+                        if (i + 1 < len && sql.charAt(i + 1) == quote) {
+                            i += 2;
+                        } else {
+                            i++;
+                            break;
+                        }
+                    } else {
+                        i++;
+                    }
+                }
+                out.append(" '' ");
             } else {
-                int end = s.indexOf("*/");
-                s = end >= 0 ? s.substring(end + 2).trim() : "";
+                out.append(c);
+                i++;
             }
         }
-        return s;
+        return out.toString();
     }
 
     private SqlRiskLevel maxRisk(SqlRiskLevel a, SqlRiskLevel b) {

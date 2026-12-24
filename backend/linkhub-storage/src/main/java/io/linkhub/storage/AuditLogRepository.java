@@ -59,22 +59,32 @@ public class AuditLogRepository {
     }
 
     public boolean verifyChainIntegrity() {
-        List<AuditLogEntry> entries = jdbc.query("SELECT * FROM audit_logs ORDER BY id ASC", this::mapRow);
-        String expectedPrev = GENESIS_HASH;
-        for (AuditLogEntry e : entries) {
-            if (!expectedPrev.equals(e.prevHash())) {
-                return false;
-            }
-            String canonical = e.prevHash() + "|" + e.action() + "|" + nonNull(e.connectionId()) + "|"
-                    + nonNull(e.environment()) + "|" + e.riskLevel().name() + "|" + e.summary() + "|"
-                    + e.success() + "|" + e.createdAt().toString();
-            String recomputed = CryptoVaultService.sha256Hex(canonical);
-            if (!recomputed.equals(e.entryHash())) {
-                return false;
-            }
-            expectedPrev = e.entryHash();
-        }
-        return true;
+        Boolean intact = jdbc.query(
+                "SELECT action, connection_id, environment, risk_level, summary, success, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY id ASC",
+                rs -> {
+                    String expectedPrev = GENESIS_HASH;
+                    while (rs.next()) {
+                        String prevHash = rs.getString("prev_hash");
+                        if (!expectedPrev.equals(prevHash)) {
+                            return false;
+                        }
+                        String canonical = prevHash + "|" + rs.getString("action") + "|"
+                                + nonNull(rs.getString("connection_id")) + "|"
+                                + nonNull(rs.getString("environment")) + "|"
+                                + rs.getString("risk_level") + "|"
+                                + rs.getString("summary") + "|"
+                                + (rs.getInt("success") == 1) + "|"
+                                + rs.getString("created_at");
+                        String entryHash = rs.getString("entry_hash");
+                        if (!CryptoVaultService.sha256Hex(canonical).equals(entryHash)) {
+                            return false;
+                        }
+                        expectedPrev = entryHash;
+                    }
+                    return true;
+                }
+        );
+        return Boolean.TRUE.equals(intact);
     }
 
     private String findLatestHash() {

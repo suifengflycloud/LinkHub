@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Check, Copy, Download, Filter, Shield, X } from 'lucide-react';
 import type { QueryResult } from '../types/linkhub';
@@ -11,10 +11,17 @@ interface VirtualDataGridProps {
 
 export function VirtualDataGrid({ result, editable, onCellEdit }: VirtualDataGridProps) {
   const parentRef = useRef<HTMLDivElement>(null);
+  const committingRef = useRef(false);
   const [filterText, setFilterText] = useState('');
   const [selectedCell, setSelectedCell] = useState<{ row: number; col: number } | null>(null);
   const [editingCell, setEditingCell] = useState<{ row: number; col: number; draft: string } | null>(null);
   const [copiedCell, setCopiedCell] = useState(false);
+
+  useEffect(() => {
+    setSelectedCell(null);
+    setEditingCell(null);
+    committingRef.current = false;
+  }, [result.executionId]);
 
   const filteredRows = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -56,7 +63,7 @@ export function VirtualDataGrid({ result, editable, onCellEdit }: VirtualDataGri
     const escape = (v: unknown) => {
       if (v === null || v === undefined) return '';
       const s = String(v);
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const header = result.columns.map((c) => escape(c.label)).join(',');
     const body = filteredRows.map(({ row }) => row.map(escape).join(',')).join('\n');
@@ -82,12 +89,18 @@ export function VirtualDataGrid({ result, editable, onCellEdit }: VirtualDataGri
   };
 
   const commitEdit = async () => {
-    if (!editingCell || !onCellEdit) return;
-    const target = filteredRows[editingCell.row];
-    if (target) {
-      await onCellEdit(target.originalIndex, editingCell.col, editingCell.draft);
-    }
+    if (!editingCell || !onCellEdit || committingRef.current) return;
+    committingRef.current = true;
+    const current = editingCell;
     setEditingCell(null);
+    try {
+      const target = filteredRows[current.row];
+      if (target) {
+        await onCellEdit(target.originalIndex, current.col, current.draft);
+      }
+    } finally {
+      committingRef.current = false;
+    }
   };
 
   return (

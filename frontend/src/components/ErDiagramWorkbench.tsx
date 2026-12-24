@@ -154,7 +154,6 @@ export function ErDiagramWorkbench({ tab }: { tab: WorkspaceTab }) {
 
   useEffect(() => {
     if (!model) return;
-    const q = search.trim().toLowerCase();
     const flowNodes: Node<TableFlowData>[] = model.tables.map((t) => ({
       id: t.id,
       type: 'erTable',
@@ -162,7 +161,7 @@ export function ErDiagramWorkbench({ tab }: { tab: WorkspaceTab }) {
       data: {
         table: t,
         fkCols: fkColsByTable.get(t.tableName) || new Set(),
-        highlighted: Boolean(q && t.tableName.toLowerCase().includes(q)),
+        highlighted: false,
         onInspect: handleInspect,
       },
     }));
@@ -182,7 +181,18 @@ export function ErDiagramWorkbench({ tab }: { tab: WorkspaceTab }) {
 
     setNodes(flowNodes);
     setEdges(flowEdges);
-  }, [model, search, fkColsByTable, handleInspect, setNodes, setEdges]);
+  }, [model, fkColsByTable, handleInspect, setNodes, setEdges]);
+
+  useEffect(() => {
+    const q = search.trim().toLowerCase();
+    setNodes((prev) =>
+      prev.map((node) => {
+        const nextHighlighted = Boolean(q && node.data.table.tableName.toLowerCase().includes(q));
+        if (node.data.highlighted === nextHighlighted) return node;
+        return { ...node, data: { ...node.data, highlighted: nextHighlighted } };
+      })
+    );
+  }, [search, setNodes]);
 
   const exportMermaid = async () => {
     if (!model) return;

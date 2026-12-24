@@ -59,15 +59,19 @@ export function CommandPalette() {
       setHits([]);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(async () => {
       try {
         const res = await api.globalSearch(query);
-        setHits(res);
+        if (!cancelled) setHits(res);
       } catch {
-        setHits([]);
+        if (!cancelled) setHits([]);
       }
     }, 120);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [query, commandPaletteOpen]);
 
   if (!commandPaletteOpen) return null;

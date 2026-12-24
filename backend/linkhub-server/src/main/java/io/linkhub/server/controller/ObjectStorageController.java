@@ -62,12 +62,13 @@ public class ObjectStorageController {
             @RequestParam String key
     ) {
         byte[] bytes = workspaceService.getObjectBytes(connectionId, bucket, key);
-        boolean isImage = isImageKey(key);
-        if (isImage) {
+        String rasterMime = resolveSafeRasterImageMime(key);
+        if (rasterMime != null) {
             return ApiResponse.ok(Map.of(
                     "bucket", bucket,
                     "key", key,
                     "kind", "image",
+                    "mimeType", rasterMime,
                     "size", bytes.length,
                     "base64", Base64.getEncoder().encodeToString(bytes)
             ));
@@ -126,9 +127,12 @@ public class ObjectStorageController {
         return ApiResponse.ok(workspaceService.generateObjectPresignedUrl(connectionId, bucket, key, expiresInSeconds));
     }
 
-    private boolean isImageKey(String key) {
+    private String resolveSafeRasterImageMime(String key) {
         String lower = key.toLowerCase();
-        return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-                || lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".svg");
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".webp")) return "image/webp";
+        return null;
     }
 }

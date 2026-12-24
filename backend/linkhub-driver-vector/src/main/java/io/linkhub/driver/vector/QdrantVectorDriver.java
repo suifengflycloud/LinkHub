@@ -84,7 +84,8 @@ public class QdrantVectorDriver implements VectorDriver {
 
     @Override
     public VectorCollectionInfo describeCollection(ResolvedEndpoint endpoint, String collectionName) {
-        JsonNode result = sendGet(endpoint, "/collections/" + collectionName).path("result");
+        String encoded = encodePathSegment(collectionName);
+        JsonNode result = sendGet(endpoint, "/collections/" + encoded).path("result");
         long points = result.path("points_count").asLong(0);
         String status = result.path("status").asText("green");
         JsonNode vectorsCfg = result.path("config").path("params").path("vectors");
@@ -106,7 +107,8 @@ public class QdrantVectorDriver implements VectorDriver {
         if (request.filter() != null && !request.filter().isEmpty()) {
             body.put("filter", request.filter());
         }
-        JsonNode resp = sendPost(endpoint, "/collections/" + request.collectionName() + "/points/search", body);
+        String encoded = encodePathSegment(request.collectionName());
+        JsonNode resp = sendPost(endpoint, "/collections/" + encoded + "/points/search", body);
         List<VectorSearchHit> hits = new ArrayList<>();
         for (JsonNode hit : resp.path("result")) {
             String id = hit.path("id").asText();
@@ -183,5 +185,13 @@ public class QdrantVectorDriver implements VectorDriver {
         String scheme = endpoint.profile().sslEnabled() ? "https" : "http";
         int port = endpoint.effectivePort() > 0 ? endpoint.effectivePort() : 6333;
         return scheme + "://" + endpoint.effectiveHost() + ":" + port;
+    }
+
+    private String encodePathSegment(String segment) {
+        if (segment == null || segment.isBlank()) {
+            throw new LinkHubException("QDRANT_INVALID_COLLECTION", "Collection name cannot be empty");
+        }
+        return java.net.URLEncoder.encode(segment.trim(), java.nio.charset.StandardCharsets.UTF_8)
+                .replace("+", "%20");
     }
 }

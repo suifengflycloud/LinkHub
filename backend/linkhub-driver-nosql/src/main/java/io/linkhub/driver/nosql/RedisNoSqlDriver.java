@@ -1,10 +1,15 @@
 package io.linkhub.driver.nosql;
 
 import io.lettuce.core.KeyScanCursor;
+import io.lettuce.core.LettuceFutures;
+import io.lettuce.core.MapScanCursor;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.ScanArgs;
+import io.lettuce.core.ValueScanCursor;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.StringCodec;
 import io.lettuce.core.output.ArrayOutput;
@@ -25,14 +30,25 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Component;
 
 /**
  * Non-blocking Lettuce-backed Redis / Valkey driver.
- * Uses cursor-based SCAN instead of KEYS * to stay safe on production Redis instances.
+ * Uses cursor-based SCAN/HSCAN/SSCAN with async pipelining to stay fast and safe on production Redis instances.
  */
 @Component
 public class RedisNoSqlDriver implements NoSqlDriver {
+
+    private static final Set<String> READ_ONLY_COMMANDS = Set.of(
+            "PING", "INFO", "DBSIZE", "TIME", "EXISTS", "TYPE", "TTL", "PTTL",
+            "GET", "MGET", "STRLEN", "GETRANGE",
+            "HGET", "HMGET", "HKEYS", "HLEN", "HSCAN", "HEXISTS", "HGETALL",
+            "LRANGE", "LLEN", "LINDEX",
+            "SMEMBERS", "SCARD", "SISMEMBER", "SSCAN",
+            "ZRANGE", "ZREVRANGE", "ZCARD", "ZSCORE", "ZRANK", "ZSCAN",
+            "SCAN", "MEMORY"
+    );
 
     private record CachedRedis(RedisClient client, StatefulRedisConnection<String, String> connection) {
         void close() {
@@ -76,20 +92,48 @@ public class RedisNoSqlDriver implements NoSqlDriver {
     public List<NoSqlKeyEntry> scanKeys(ResolvedEndpoint endpoint, String pattern, int limit) {
         int safeLimit = Math.max(1, Math.min(limit, 2000));
         String match = (pattern == null || pattern.isBlank()) ? "*" : pattern.trim();
-        RedisCommands<String, String> cmd = getCommands(endpoint);
-        List<NoSqlKeyEntry> result = new ArrayList<>();
+        StatefulRedisConnection<String, String> conn = getConnection(endpoint);
+        RedisCommands<String, String> cmd = conn.sync();
+        RedisAsyncCommands<String, String> async = conn.async();
+
+        List<String> keys = new ArrayList<>();
         ScanArgs args = ScanArgs.Builder.matches(match).limit(Math.min(200, safeLimit));
         KeyScanCursor<String> cursor = cmd.scan(args);
 
         while (true) {
             for (String key : cursor.getKeys()) {
-                if (result.size() >= safeLimit) break;
-                String type = cmd.type(key);
-                long ttl = cmd.ttl(key);
-                result.add(new NoSqlKeyEntry(key, type, ttl, null, null));
+                if (keys.size() >= safeLimit) break;
+                keys.add(key);
             }
-            if (cursor.isFinished() || result.size() >= safeLimit) break;
+            if (cursor.isFinished() || keys.size() >= safeLimit) break;
             cursor = cmd.scan(cursor, args);
+        }
+
+        if (keys.isEmpty()) {
+            return List.of();
+        }
+
+        // Pipeline TYPE and TTL asynchronously to avoid 2*N sequential round-trips
+        List<RedisFuture<String>> typeFutures = new ArrayList<>(keys.size());
+        List<RedisFuture<Long>> ttlFutures = new ArrayList<>(keys.size());
+        List<RedisFuture<?>> allFutures = new ArrayList<>(keys.size() * 2);
+        for (String key : keys) {
+            RedisFuture<String> tf = async.type(key);
+            RedisFuture<Long> lf = async.ttl(key);
+            typeFutures.add(tf);
+            ttlFutures.add(lf);
+            allFutures.add(tf);
+            allFutures.add(lf);
+        }
+        LettuceFutures.awaitAll(10, TimeUnit.SECONDS, allFutures.toArray(new RedisFuture<?>[0]));
+
+        List<NoSqlKeyEntry> result = new ArrayList<>(keys.size());
+        for (int i = 0; i < keys.size(); i++) {
+            String type = "unknown";
+            long ttl = -1L;
+            try { type = typeFutures.get(i).get(); } catch (Exception ignored) {}
+            try { ttl = ttlFutures.get(i).get(); } catch (Exception ignored) {}
+            result.add(new NoSqlKeyEntry(keys.get(i), type, ttl, null, null));
         }
         return result;
     }
@@ -106,9 +150,21 @@ public class RedisNoSqlDriver implements NoSqlDriver {
 
         Object value = switch (type.toLowerCase(Locale.ROOT)) {
             case "string" -> cmd.get(key);
-            case "hash" -> cmd.hgetall(key);
+            case "hash" -> {
+                MapScanCursor<String, String> scan = cmd.hscan(key, ScanArgs.Builder.limit(200));
+                Map<String, String> map = new LinkedHashMap<>();
+                for (Map.Entry<String, String> e : scan.getMap().entrySet()) {
+                    if (map.size() >= 200) break;
+                    map.put(e.getKey(), e.getValue());
+                }
+                yield map;
+            }
             case "list" -> cmd.lrange(key, 0, 199);
-            case "set" -> cmd.smembers(key);
+            case "set" -> {
+                ValueScanCursor<String> scan = cmd.sscan(key, ScanArgs.Builder.limit(200));
+                List<String> members = scan.getValues();
+                yield members.size() > 200 ? members.subList(0, 200) : members;
+            }
             case "zset" -> cmd.zrangeWithScores(key, 0, 199).stream()
                     .map(sv -> Map.of("member", sv.getValue(), "score", sv.getScore()))
                     .toList();
@@ -135,14 +191,19 @@ public class RedisNoSqlDriver implements NoSqlDriver {
     @Override
     public String executeCommand(ResolvedEndpoint endpoint, String commandLine) {
         if (commandLine == null || commandLine.isBlank()) return "";
-        String[] parts = commandLine.trim().split("\\s+");
-        String op = parts[0].toUpperCase(Locale.ROOT);
+        List<String> parts = parseCommandTokens(commandLine.trim());
+        if (parts.isEmpty()) return "";
+        String op = parts.getFirst().toUpperCase(Locale.ROOT);
+        if (endpoint.profile().readOnly() && !READ_ONLY_COMMANDS.contains(op)) {
+            throw new LinkHubException("READ_ONLY_BLOCKED",
+                    "Redis command '" + op + "' is blocked while Read-Only mode is active.");
+        }
         RedisCommands<String, String> cmd = getCommands(endpoint);
         try {
             CommandType type = CommandType.valueOf(op);
             CommandArgs<String, String> args = new CommandArgs<>(StringCodec.UTF8);
-            for (int i = 1; i < parts.length; i++) {
-                args.add(parts[i]);
+            for (int i = 1; i < parts.size(); i++) {
+                args.add(parts.get(i));
             }
             Object res = cmd.dispatch(type, new ArrayOutput<>(StringCodec.UTF8), args);
             return String.valueOf(res);
@@ -169,10 +230,13 @@ public class RedisNoSqlDriver implements NoSqlDriver {
 
     @Override
     public void closeConnection(String connectionId) {
-        CachedRedis removed = connections.remove(connectionId);
-        if (removed != null) {
-            removed.close();
-        }
+        connections.entrySet().removeIf(entry -> {
+            if (entry.getKey().startsWith(connectionId + "::")) {
+                entry.getValue().close();
+                return true;
+            }
+            return false;
+        });
     }
 
     @PreDestroy
@@ -182,15 +246,54 @@ public class RedisNoSqlDriver implements NoSqlDriver {
     }
 
     private RedisCommands<String, String> getCommands(ResolvedEndpoint endpoint) {
-        CachedRedis cached = connections.compute(endpoint.profile().id(), (id, existing) -> {
+        return getConnection(endpoint).sync();
+    }
+
+    private StatefulRedisConnection<String, String> getConnection(ResolvedEndpoint endpoint) {
+        String cacheKey = endpoint.profile().id() + "::" + endpoint.effectiveHost() + ":" + endpoint.effectivePort();
+        CachedRedis cached = connections.compute(cacheKey, (id, existing) -> {
             if (existing != null && existing.connection().isOpen()) {
                 return existing;
             }
             if (existing != null) existing.close();
             RedisClient client = RedisClient.create(buildUri(endpoint));
-            return new CachedRedis(client, client.connect());
+            try {
+                return new CachedRedis(client, client.connect());
+            } catch (Exception e) {
+                try { client.shutdown(); } catch (Exception ignored) {}
+                throw e;
+            }
         });
-        return cached.connection().sync();
+        return cached.connection();
+    }
+
+    private List<String> parseCommandTokens(String input) {
+        List<String> tokens = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        char quote = 0;
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                } else if (c == '\\' && i + 1 < input.length()) {
+                    cur.append(input.charAt(++i));
+                } else {
+                    cur.append(c);
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (Character.isWhitespace(c)) {
+                if (!cur.isEmpty()) {
+                    tokens.add(cur.toString());
+                    cur.setLength(0);
+                }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (!cur.isEmpty()) tokens.add(cur.toString());
+        return tokens;
     }
 
     private RedisURI buildUri(ResolvedEndpoint endpoint) {

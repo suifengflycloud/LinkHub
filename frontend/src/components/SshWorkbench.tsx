@@ -25,6 +25,7 @@ export function SshWorkbench({ tab }: { tab: WorkspaceTab }) {
   const termContainerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
   const [connected, setConnected] = useState(false);
   const [metrics, setMetrics] = useState<ServerMetrics | null>(null);
@@ -37,6 +38,8 @@ export function SshWorkbench({ tab }: { tab: WorkspaceTab }) {
 
   const connectTerminal = () => {
     if (!termContainerRef.current) return;
+    resizeObserverRef.current?.disconnect();
+    resizeObserverRef.current = null;
     wsRef.current?.close();
     termRef.current?.dispose();
 
@@ -62,7 +65,7 @@ export function SshWorkbench({ tab }: { tab: WorkspaceTab }) {
     term.loadAddon(fitAddon);
     term.loadAddon(new WebLinksAddon());
     term.open(termContainerRef.current);
-    fitAddon.fit();
+    try { fitAddon.fit(); } catch { /* container may be hidden */ }
     termRef.current = term;
 
     term.writeln('\x1b[36m[LinkHub SSH Engine]\x1b[0m Establishing encrypted SSH session...');
@@ -98,12 +101,18 @@ export function SshWorkbench({ tab }: { tab: WorkspaceTab }) {
     });
 
     const ro = new ResizeObserver(() => {
-      fitAddon.fit();
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      if (termRef.current !== term) return;
+      try {
+        fitAddon.fit();
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+      } catch {
+        // Ignore transient resize errors while tab is unmounting
       }
     });
     ro.observe(termContainerRef.current);
+    resizeObserverRef.current = ro;
   };
 
   const loadMetrics = async () => {
@@ -133,8 +142,12 @@ export function SshWorkbench({ tab }: { tab: WorkspaceTab }) {
     loadMetrics();
     loadSftp('.');
     return () => {
+      resizeObserverRef.current?.disconnect();
+      resizeObserverRef.current = null;
       wsRef.current?.close();
+      wsRef.current = null;
       termRef.current?.dispose();
+      termRef.current = null;
     };
   }, [tab.connectionId]);
 
@@ -166,16 +179,24 @@ export function SshWorkbench({ tab }: { tab: WorkspaceTab }) {
 
   const handleMkdir = async () => {
     const name = window.prompt('New folder name:');
-    if (!name) return;
+    if (!name?.trim()) return;
     const base = sftpPath === '.' || sftpPath === '/' ? '' : sftpPath;
-    await api.mkdirSftp(tab.connectionId, `${base}/${name}`);
-    loadSftp(sftpPath);
+    try {
+      await api.mkdirSftp(tab.connectionId, `${base}/${name.trim()}`);
+      loadSftp(sftpPath);
+    } catch (e) {
+      notify('error', e instanceof Error ? e.message : 'Failed to create remote directory');
+    }
   };
 
   const handleDeleteEntry = async (entry: SshFileEntry) => {
     if (!window.confirm(`Delete remote ${entry.directory ? 'folder' : 'file'} "${entry.path}"?`)) return;
-    await api.deleteSftp(tab.connectionId, entry.path, entry.directory);
-    loadSftp(sftpPath);
+    try {
+      await api.deleteSftp(tab.connectionId, entry.path, entry.directory);
+      loadSftp(sftpPath);
+    } catch (e) {
+      notify('error', e instanceof Error ? e.message : 'Failed to delete remote path');
+    }
   };
 
   return (
