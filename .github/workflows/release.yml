@@ -19,6 +19,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-backend:
     name: Build & Test Java 21 Engine
@@ -60,6 +64,7 @@ jobs:
             os: macos-latest
             rust_target: aarch64-apple-darwin
             java_arch: arm64
+            bundle_args: ''
             artifact_name: linkhub-macos-aarch64
             bundle_glob: |
               desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
@@ -67,6 +72,7 @@ jobs:
             os: macos-latest
             rust_target: x86_64-apple-darwin
             java_arch: x64
+            bundle_args: ''
             artifact_name: linkhub-macos-x64
             bundle_glob: |
               desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
@@ -74,18 +80,20 @@ jobs:
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
             java_arch: x64
+            bundle_args: ''
             artifact_name: linkhub-windows-x64
             bundle_glob: |
               desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
               desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-          - label: Linux (x64 AppImage & DEB)
+          - label: Linux (x64 DEB & RPM)
             os: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
             java_arch: x64
+            bundle_args: '--bundles deb,rpm'
             artifact_name: linkhub-linux-x64
             bundle_glob: |
-              desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
               desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm
 
     steps:
       - name: Checkout repository
@@ -172,8 +180,9 @@ jobs:
         working-directory: desktop
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
         run: |
-          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }} --config src-tauri/tauri.ci.conf.json
+          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }} --config src-tauri/tauri.ci.conf.json ${{ matrix.bundle_args }}
 
       - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v7
@@ -193,7 +202,6 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: release-assets
-          merge-multiple: true
 
       - name: Resolve release tag
         id: meta
@@ -223,5 +231,5 @@ jobs:
             release-assets/**/*.dmg
             release-assets/**/*.exe
             release-assets/**/*.msi
-            release-assets/**/*.AppImage
             release-assets/**/*.deb
+            release-assets/**/*.rpm
