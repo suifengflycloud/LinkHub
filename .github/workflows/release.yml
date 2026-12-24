@@ -61,7 +61,7 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
-            os: macos-latest
+            os: macos-15
             rust_target: aarch64-apple-darwin
             java_arch: arm64
             bundle_args: ''
@@ -69,7 +69,7 @@ jobs:
             bundle_glob: |
               desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - label: macOS Intel (x64)
-            os: macos-latest
+            os: macos-15-intel
             rust_target: x86_64-apple-darwin
             java_arch: x64
             bundle_args: ''
