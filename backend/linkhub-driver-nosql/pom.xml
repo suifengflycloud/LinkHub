@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.linkhub</groupId>
         <artifactId>linkhub-parent</artifactId>
-        <version>0.2.0-SNAPSHOT</version>
+        <version>1.0.0</version>
     </parent>
     <artifactId>linkhub-driver-nosql</artifactId>
 

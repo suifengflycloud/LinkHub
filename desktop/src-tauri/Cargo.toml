@@ -1,6 +1,6 @@
 [package]
 name = "linkhub-desktop"
-version = "0.1.0"
+version = "1.0.0"
 description = "LinkHub Desktop Host (Tauri 2 + Java 21 Sidecar Orchestrator)"
 authors = ["LinkHub Contributors"]
 edition = "2021"

@@ -173,7 +173,7 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
-          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }} --config '{"build":{"beforeBuildCommand":""}}'
+          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }} --config src-tauri/tauri.ci.conf.json
 
       - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v7
@@ -207,7 +207,7 @@ jobs:
             CLEAN_VER="${INPUT_VERSION#v}"
             TAG="v${CLEAN_VER}"
           else
-            TAG="v0.2.0-manual-${GITHUB_RUN_NUMBER}"
+            TAG="v1.0.0-manual-${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 

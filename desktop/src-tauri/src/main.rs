@@ -85,8 +85,8 @@ fn resolve_engine_jar(resource_dir: Option<&PathBuf>) -> Option<PathBuf> {
     }
 
     let dev_candidates = [
-        PathBuf::from("../../backend/linkhub-server/target/linkhub-server-0.2.0-SNAPSHOT.jar"),
-        PathBuf::from("../backend/linkhub-server/target/linkhub-server-0.2.0-SNAPSHOT.jar"),
+        PathBuf::from("../../backend/linkhub-server/target/linkhub-server-1.0.0.jar"),
+        PathBuf::from("../backend/linkhub-server/target/linkhub-server-1.0.0.jar"),
     ];
     dev_candidates.into_iter().find(|p| p.exists())
 }
