@@ -1,0 +1,222 @@
+name: Release LinkHub Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (e.g. 0.2.0-rc1). Defaults to tauri.conf.json version.'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Create/update a GitHub Release with all installers attached (otherwise uploads to Actions Artifacts only)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-backend:
+    name: Build & Test Java 21 Engine
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Run full backend tests & package Spring Boot JAR
+        working-directory: backend
+        run: |
+          mvn -B test
+          mvn -B package -DskipTests
+
+      - name: Upload LinkHub Engine JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: linkhub-engine-jar
+          path: backend/linkhub-server/target/linkhub-server-*.jar
+          if-no-files-found: error
+          retention-days: 7
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    needs: build-backend
+    fail-fast: false
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            java_arch: arm64
+            artifact_name: linkhub-macos-aarch64
+            bundle_glob: |
+              desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          - label: macOS Intel (x64)
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            java_arch: x64
+            artifact_name: linkhub-macos-x64
+            bundle_glob: |
+              desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+          - label: Windows (x64)
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            java_arch: x64
+            artifact_name: linkhub-windows-x64
+            bundle_glob: |
+              desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+          - label: Linux (x64 AppImage & DEB)
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            java_arch: x64
+            artifact_name: linkhub-linux-x64
+            bundle_glob: |
+              desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+              desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri 2 system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - name: Setup JDK 21 for target architecture (jlink bundled JRE)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          architecture: ${{ matrix.java_arch }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust stable & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Download packaged Java 21 Engine JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: linkhub-engine-jar
+          path: backend/linkhub-server/target
+
+      - name: Sync Tauri app version from tag or input
+        shell: python
+        run: |
+          import json, os, re
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          input_ver = "${{ inputs.version }}".strip()
+          raw_ver = input_ver or (ref_name[1:] if ref_name.startswith("v") else "")
+          if raw_ver:
+              clean_ver = re.sub(r"[^0-9A-Za-z.\-+]", "", raw_ver)
+              cfg_path = "desktop/src-tauri/tauri.conf.json"
+              with open(cfg_path, "r", encoding="utf-8") as f:
+                  cfg = json.load(f)
+              cfg["version"] = clean_ver
+              with open(cfg_path, "w", encoding="utf-8") as f:
+                  json.dump(cfg, f, indent=2)
+                  f.write("\n")
+              print(f"Synced Tauri version -> {clean_ver}")
+
+      - name: Install & build React 19 frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Stage Engine JAR & build minimal jlink JRE
+        run: python scripts/prepare-desktop-bundle.py
+
+      - name: Install Tauri 2 CLI & build native desktop installers
+        working-directory: desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }}
+
+      - name: Upload platform installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.bundle_glob }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            TAG="v${{ inputs.version }}"
+          else
+            TAG="v0.2.0-manual-${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Release with all installers to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: LinkHub ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          files: |
+            release-assets/*.dmg
+            release-assets/*.exe
+            release-assets/*.msi
+            release-assets/*.AppImage
+            release-assets/*.deb

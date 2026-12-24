@@ -49,8 +49,14 @@ npm install
 npm run dev
 ```
 
-### 3. Build Desktop Package (Tauri 2)
+### 3. Build Desktop Package Locally (Tauri 2 + Bundled JRE)
 ```bash
 cd backend && mvn -B package -DskipTests
-cd ../desktop/src-tauri && cargo build --release
+cd .. && python3 scripts/prepare-desktop-bundle.py
+cd desktop && npx @tauri-apps/cli build
 ```
+
+### 4. Automated Cross-Platform Release CI (GitHub Actions)
+- **Tag Release (Automatic)**: Push any version tag matching `v*` (e.g. `git tag v0.2.0 && git push origin v0.2.0`) to automatically build macOS (Apple Silicon & Intel `.dmg`), Windows (`.exe` / `.msi`), and Linux (`.AppImage` / `.deb`) installers with a self-contained `jlink` JDK 21 JRE and publish them to **GitHub Releases → Assets**.
+- **Manual Build**: Run **Actions → Release LinkHub Desktop → Run workflow** to trigger on-demand builds into **Actions Artifacts** (or optionally publish a Release).
+

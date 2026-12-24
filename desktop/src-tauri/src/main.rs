@@ -1,9 +1,16 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use rand::RngCore;
 use serde::Serialize;
-use std::net::TcpListener;
-use std::process::{Child, Command};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use tauri::{Manager, State};
+use std::time::{Duration, Instant};
+use tauri::{Manager, RunEvent, State};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
 #[derive(Serialize, Clone)]
 struct BackendConnectionInfo {
@@ -13,13 +20,13 @@ struct BackendConnectionInfo {
 }
 
 struct JavaSidecarState {
-    info: BackendConnectionInfo,
+    info: Mutex<BackendConnectionInfo>,
     child: Mutex<Option<Child>>,
 }
 
 #[tauri::command]
 fn get_backend_config(state: State<'_, JavaSidecarState>) -> BackendConnectionInfo {
-    state.info.clone()
+    state.info.lock().expect("backend info lock poisoned").clone()
 }
 
 fn find_free_localhost_port() -> u16 {
@@ -33,57 +40,146 @@ fn generate_256bit_token() -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn spawn_java_engine(port: u16, token: &str) -> Option<Child> {
-    let jar_path = std::env::var("LINKHUB_ENGINE_JAR")
-        .unwrap_or_else(|_| "../../backend/linkhub-server/target/linkhub-server-0.2.0-SNAPSHOT.jar".to_string());
+fn resolve_java_binary(resource_dir: Option<&PathBuf>) -> PathBuf {
+    let exe = if cfg!(target_os = "windows") { "java.exe" } else { "java" };
 
-    if !std::path::Path::new(&jar_path).exists() {
-        return None;
+    if let Some(res_dir) = resource_dir {
+        let bundled = res_dir.join("resources").join("jre").join("bin").join(exe);
+        if bundled.exists() {
+            return bundled;
+        }
+        let bundled_flat = res_dir.join("jre").join("bin").join(exe);
+        if bundled_flat.exists() {
+            return bundled_flat;
+        }
     }
 
-    Command::new("java")
-        .arg("-Xms128m")
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        let home_java = PathBuf::from(java_home).join("bin").join(exe);
+        if home_java.exists() {
+            return home_java;
+        }
+    }
+
+    PathBuf::from(exe)
+}
+
+fn resolve_engine_jar(resource_dir: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Ok(override_jar) = std::env::var("LINKHUB_ENGINE_JAR") {
+        let p = PathBuf::from(override_jar);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+
+    if let Some(res_dir) = resource_dir {
+        let bundled = res_dir.join("resources").join("engine").join("linkhub-server.jar");
+        if bundled.exists() {
+            return Some(bundled);
+        }
+        let bundled_flat = res_dir.join("engine").join("linkhub-server.jar");
+        if bundled_flat.exists() {
+            return Some(bundled_flat);
+        }
+    }
+
+    let dev_candidates = [
+        PathBuf::from("../../backend/linkhub-server/target/linkhub-server-0.2.0-SNAPSHOT.jar"),
+        PathBuf::from("../backend/linkhub-server/target/linkhub-server-0.2.0-SNAPSHOT.jar"),
+    ];
+    dev_candidates.into_iter().find(|p| p.exists())
+}
+
+fn spawn_java_engine(resource_dir: Option<&PathBuf>, port: u16, token: &str) -> Option<Child> {
+    let jar_path = resolve_engine_jar(resource_dir)?;
+    let java_bin = resolve_java_binary(resource_dir);
+
+    let mut cmd = Command::new(&java_bin);
+    cmd.arg("-Xms128m")
         .arg("-Xmx1024m")
+        .arg("-XX:+UseG1GC")
         .arg("-jar")
-        .arg(jar_path)
+        .arg(&jar_path)
         .env("LINKHUB_PORT", port.to_string())
         .env("LINKHUB_SESSION_TOKEN", token)
         .env("LINKHUB_DEV_MODE", "false")
-        .spawn()
-        .ok()
+        .stdin(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn().ok()
+}
+
+fn wait_for_engine_port(port: u16, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let addr = format!("127.0.0.1:{}", port);
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(120)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn terminate_sidecar(app: &tauri::AppHandle) {
+    if let Some(sidecar) = app.try_state::<JavaSidecarState>() {
+        if let Ok(mut guard) = sidecar.child.lock() {
+            if let Some(mut proc) = guard.take() {
+                let _ = proc.kill();
+                let _ = proc.wait();
+            }
+        }
+    }
 }
 
 fn main() {
-    let port = find_free_localhost_port();
-    let token = generate_256bit_token();
-    let child = spawn_java_engine(port, &token);
-
-    let effective_port = if child.is_some() { port } else { 18420 };
-    let info = BackendConnectionInfo {
-        base_url: format!("http://127.0.0.1:{}", effective_port),
-        ws_url: format!("ws://127.0.0.1:{}", effective_port),
-        session_token: token,
+    let initial_info = BackendConnectionInfo {
+        base_url: "http://127.0.0.1:18420".to_string(),
+        ws_url: "ws://127.0.0.1:18420".to_string(),
+        session_token: String::new(),
     };
 
     let state = JavaSidecarState {
-        info,
-        child: Mutex::new(child),
+        info: Mutex::new(initial_info),
+        child: Mutex::new(None),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_backend_config])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                if let Some(sidecar) = window.try_state::<JavaSidecarState>() {
+        .setup(|app| {
+            let resource_dir = app.path().resource_dir().ok();
+            let port = find_free_localhost_port();
+            let token = generate_256bit_token();
+
+            if let Some(child) = spawn_java_engine(resource_dir.as_ref(), port, &token) {
+                if let Some(sidecar) = app.try_state::<JavaSidecarState>() {
                     if let Ok(mut guard) = sidecar.child.lock() {
-                        if let Some(mut proc) = guard.take() {
-                            let _ = proc.kill();
-                        }
+                        *guard = Some(child);
+                    }
+                    if let Ok(mut info) = sidecar.info.lock() {
+                        *info = BackendConnectionInfo {
+                            base_url: format!("http://127.0.0.1:{}", port),
+                            ws_url: format!("ws://127.0.0.1:{}", port),
+                            session_token: token,
+                        };
                     }
                 }
+                wait_for_engine_port(port, Duration::from_secs(12));
             }
+            Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running LinkHub desktop host");
+        .invoke_handler(tauri::generate_handler![get_backend_config])
+        .build(tauri::generate_context!())
+        .expect("error while building LinkHub desktop host");
+
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+            terminate_sidecar(app_handle);
+        }
+        _ => {}
+    });
 }
