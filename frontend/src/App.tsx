@@ -4,7 +4,9 @@ import {
   Columns3,
   Cpu,
   Database,
+  GitCompareArrows,
   Layers,
+  Network,
   Plus,
   ShieldCheck,
   Terminal,
@@ -12,8 +14,11 @@ import {
 } from 'lucide-react';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionModal } from './components/ConnectionModal';
+import { DataTransferModal } from './components/DataTransferModal';
+import { ErDiagramWorkbench } from './components/ErDiagramWorkbench';
 import { NoSqlWorkbench } from './components/NoSqlWorkbench';
 import { ObjectStorageWorkbench } from './components/ObjectStorageWorkbench';
+import { SchemaDiffWorkbench } from './components/SchemaDiffWorkbench';
 import { SidebarExplorer } from './components/SidebarExplorer';
 import { SqlWorkbench } from './components/SqlWorkbench';
 import { SshWorkbench } from './components/SshWorkbench';
@@ -108,6 +113,8 @@ export default function App() {
                 {activeTab.kind === 'nosql' && <NoSqlWorkbench tab={activeTab} />}
                 {activeTab.kind === 'vector' && <VectorWorkbench tab={activeTab} />}
                 {activeTab.kind === 'object-storage' && <ObjectStorageWorkbench tab={activeTab} />}
+                {activeTab.kind === 'er-diagram' && <ErDiagramWorkbench tab={activeTab} />}
+                {activeTab.kind === 'schema-diff' && <SchemaDiffWorkbench />}
               </div>
             ) : (
               <div className="h-full flex flex-col items-center justify-center p-8 text-center">
@@ -181,6 +188,7 @@ export default function App() {
       <ConnectionModal />
       <CommandPalette />
       <VaultModal />
+      <DataTransferModal />
 
       {/* Crisp Toast Notification */}
       {toast && (
@@ -203,6 +211,8 @@ export default function App() {
 function TabIcon({ tab }: { tab: WorkspaceTab }) {
   if (tab.kind === 'ssh') return <Terminal size={12} className="text-emerald-400 shrink-0" />;
   if (tab.kind === 'object-storage') return <Cloud size={12} className="text-sky-400 shrink-0" />;
+  if (tab.kind === 'er-diagram') return <Network size={12} className="text-sky-400 shrink-0" />;
+  if (tab.kind === 'schema-diff') return <GitCompareArrows size={12} className="text-amber-400 shrink-0" />;
   if (tab.kind === 'table-structure') return <Columns3 size={12} className="text-amber-400 shrink-0" />;
   if (tab.kind === 'nosql') return <Layers size={12} className="text-amber-400 shrink-0" />;
   if (tab.kind === 'vector') return <Cpu size={12} className="text-sky-400 shrink-0" />;

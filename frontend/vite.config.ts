@@ -12,6 +12,7 @@ export default defineConfig({
           editor: ['@monaco-editor/react', 'sql-formatter'],
           terminal: ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-web-links', '@xterm/addon-webgl'],
           grid: ['@tanstack/react-virtual'],
+          flow: ['@xyflow/react'],
         },
       },
     },

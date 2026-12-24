@@ -42,4 +42,13 @@ public interface RdbmsDriver extends DataSourceDriver {
             Object newValue,
             Map<String, Object> primaryKeyValues
     );
+
+    int insertBatch(
+            ResolvedEndpoint endpoint,
+            String database,
+            String schema,
+            String tableName,
+            List<String> columns,
+            List<List<Object>> rows
+    );
 }

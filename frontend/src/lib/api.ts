@@ -4,7 +4,10 @@ import type {
   ConnectionProfile,
   ConnectionSaveRequest,
   ConnectionTestResult,
+  DataImportResult,
   DatabaseObjectSummary,
+  ErDiagramModel,
+  ExplainPlanTree,
   GlobalSearchHit,
   NoSqlKeyEntry,
   ObjectBucketInfo,
@@ -13,6 +16,7 @@ import type {
   QueryHistoryEntry,
   QueryResult,
   SavedScript,
+  SchemaDiffReport,
   ServerMetrics,
   SqlSafetyReport,
   SshFileEntry,
@@ -20,6 +24,7 @@ import type {
   TableDetails,
   VaultStatus,
   VectorCollectionInfo,
+  VectorProjectionResult,
   VectorSearchHit,
 } from '../types/linkhub';
 
@@ -369,5 +374,103 @@ export const api = {
     const params = new URLSearchParams({ limit: String(limit) });
     if (connectionId) params.set('connectionId', connectionId);
     return request<QueryHistoryEntry[]>(`/api/v1/history?${params.toString()}`);
+  },
+
+  // Phase 3: ER Diagram, Schema Diff, Visual EXPLAIN Tree, Vector 2D PCA & Batch Transfer
+  getErDiagram: (connectionId: string, database?: string, schema?: string) => {
+    const params = new URLSearchParams();
+    if (database) params.set('database', database);
+    if (schema) params.set('schema', schema);
+    return request<ErDiagramModel>(`/api/v1/rdbms/${connectionId}/er-diagram?${params.toString()}`);
+  },
+  compareSchemas: (payload: {
+    sourceConnectionId: string;
+    sourceDatabase?: string;
+    sourceSchema?: string;
+    targetConnectionId: string;
+    targetDatabase?: string;
+    targetSchema?: string;
+  }) =>
+    request<SchemaDiffReport>('/api/v1/rdbms/diff', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getExplainTree: (payload: {
+    connectionId: string;
+    database?: string;
+    schema?: string;
+    sql: string;
+  }) =>
+    request<ExplainPlanTree>('/api/v1/rdbms/explain-tree', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  projectVectors: (queryVector: number[], hits: VectorSearchHit[]) =>
+    request<VectorProjectionResult>('/api/v1/vector/project', {
+      method: 'POST',
+      body: JSON.stringify({ queryVector, hits }),
+    }),
+  exportTableFile: async (params: {
+    connectionId: string;
+    tableName: string;
+    database?: string;
+    schema?: string;
+    format: 'csv' | 'json' | 'sql';
+    maxRows: number;
+    maskSensitiveData: boolean;
+  }) => {
+    await initializeClientSession();
+    const qs = new URLSearchParams({
+      tableName: params.tableName,
+      format: params.format,
+      maxRows: String(params.maxRows),
+      maskSensitiveData: String(params.maskSensitiveData),
+    });
+    if (params.database) qs.set('database', params.database);
+    if (params.schema) qs.set('schema', params.schema);
+    const headers: Record<string, string> = {};
+    if (sessionToken) headers['X-LinkHub-Token'] = sessionToken;
+    const res = await fetch(`${apiBase}/api/v1/transfer/${params.connectionId}/export?${qs.toString()}`, {
+      headers,
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new ApiError('EXPORT_ERROR', txt || `Export failed (${res.status})`, res.status);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${params.tableName}.${params.format}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+  importTableFile: async (params: {
+    connectionId: string;
+    tableName: string;
+    database?: string;
+    schema?: string;
+    format: 'csv' | 'json';
+    file: File;
+  }) => {
+    await initializeClientSession();
+    const form = new FormData();
+    form.append('tableName', params.tableName);
+    if (params.database) form.append('database', params.database);
+    if (params.schema) form.append('schema', params.schema);
+    form.append('format', params.format);
+    form.append('file', params.file);
+    const headers: Record<string, string> = {};
+    if (sessionToken) headers['X-LinkHub-Token'] = sessionToken;
+    const res = await fetch(`${apiBase}/api/v1/transfer/${params.connectionId}/import`, {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    const payload = (await res.json()) as ApiResponse<DataImportResult>;
+    if (!res.ok || !payload.success) {
+      throw new ApiError(payload.code || 'IMPORT_ERROR', payload.message || 'Import failed', res.status);
+    }
+    return payload.data;
   },
 };

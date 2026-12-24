@@ -21,6 +21,7 @@ interface WorkspaceState {
   connectionModalOpen: boolean;
   editingConnection: ConnectionProfile | null;
   vaultModalOpen: boolean;
+  dataTransferModal: { open: boolean; connectionId?: string; database?: string; tableName?: string };
 
   health: SystemHealth | null;
   vaultStatus: VaultStatus | null;
@@ -47,6 +48,8 @@ interface WorkspaceState {
   openConnectionModal: (editing?: ConnectionProfile | null) => void;
   closeConnectionModal: () => void;
   setVaultModalOpen: (open: boolean) => void;
+  openDataTransferModal: (opts?: { connectionId?: string; database?: string; tableName?: string }) => void;
+  closeDataTransferModal: () => void;
   notify: (type: 'info' | 'success' | 'error', message: string) => void;
 
   bootstrap: () => Promise<void>;
@@ -66,6 +69,8 @@ interface WorkspaceState {
   openConnectionWorkspace: (conn: ConnectionProfile) => void;
   openTablePreview: (conn: ConnectionProfile, database: string, table: DatabaseObjectSummary) => void;
   openTableStructure: (conn: ConnectionProfile, database: string, table: DatabaseObjectSummary) => void;
+  openErDiagram: (conn: ConnectionProfile, database?: string) => void;
+  openSchemaDiff: () => void;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
@@ -76,6 +81,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   connectionModalOpen: false,
   editingConnection: null,
   vaultModalOpen: false,
+  dataTransferModal: { open: false },
 
   health: null,
   vaultStatus: null,
@@ -332,4 +338,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       tableName: table.name,
     });
   },
+
+  openErDiagram: (conn, database) => {
+    const db = database || conn.databaseName || 'main';
+    get().openTab({
+      id: `er-${conn.id}-${db}`,
+      kind: 'er-diagram',
+      title: `${conn.name} · ER`,
+      connectionId: conn.id,
+      database: db,
+    });
+  },
+
+  openSchemaDiff: () => {
+    const first = get().connections.find((c) => c.category === 'RDBMS');
+    get().openTab({
+      id: 'studio-schema-diff',
+      kind: 'schema-diff',
+      title: 'Schema Diff & Sync',
+      connectionId: first?.id || '',
+    });
+  },
+
+  openDataTransferModal: (opts) => set({ dataTransferModal: { open: true, ...opts } }),
+  closeDataTransferModal: () => set({ dataTransferModal: { open: false } }),
 }));

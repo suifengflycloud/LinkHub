@@ -15,7 +15,8 @@ import {
 } from 'lucide-react';
 import { ApiError, api } from '../lib/api';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import type { QueryResult, SqlSafetyReport, WorkspaceTab } from '../types/linkhub';
+import type { ExplainPlanTree, QueryResult, SqlSafetyReport, WorkspaceTab } from '../types/linkhub';
+import { ExplainPlanVisualizer } from './ExplainPlanVisualizer';
 import { VirtualDataGrid } from './VirtualDataGrid';
 
 export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
@@ -36,7 +37,8 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
   const [running, setRunning] = useState(false);
   const [activeExecId, setActiveExecId] = useState<string | null>(null);
   const [result, setResult] = useState<QueryResult | null>(null);
-  const [explainResult, setExplainResult] = useState<QueryResult | null>(null);
+  const [explainTree, setExplainTree] = useState<ExplainPlanTree | null>(null);
+  const [pkColumns, setPkColumns] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<'results' | 'explain' | 'messages'>('results');
   const [editorHeightPct, setEditorHeightPct] = useState(44);
@@ -49,8 +51,18 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
     setSql(tab.sql || '');
   }, [tab.id]);
 
-  // Auto-run table preview tabs once on open
+  // Load primary keys for inline editing & auto-run table preview tabs
   useEffect(() => {
+    if (tab.tableName) {
+      api
+        .getTableDetails(tab.connectionId, tab.tableName, tab.database, tab.schema)
+        .then((details) => {
+          setPkColumns(details.columns.filter((c) => c.primaryKey).map((c) => c.name));
+        })
+        .catch(() => setPkColumns([]));
+    } else {
+      setPkColumns([]);
+    }
     if (tab.tableName && tab.sql && !result && !running) {
       runQuery(tab.sql, false);
     }
@@ -112,19 +124,56 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
     setRunning(true);
     setErrorMsg(null);
     try {
-      const res = await api.explainQuery({
+      const tree = await api.getExplainTree({
         connectionId: tab.connectionId,
         database: tab.database,
         schema: tab.schema,
         sql: queryText,
       });
-      setExplainResult(res);
+      setExplainTree(tree);
       setBottomTab('explain');
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'EXPLAIN failed');
       setBottomTab('messages');
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleCellEdit = async (rowIndex: number, colIndex: number, newValue: string) => {
+    if (!result || !tab.tableName || pkColumns.length === 0) return;
+    const targetCol = result.columns[colIndex];
+    const row = result.rows[rowIndex];
+    if (!targetCol || !row) return;
+
+    const pkMap: Record<string, unknown> = {};
+    for (const pk of pkColumns) {
+      const idx = result.columns.findIndex((c) => c.name.toLowerCase() === pk.toLowerCase());
+      if (idx === -1) {
+        notify('error', `Primary key column "${pk}" must be in result set to edit inline`);
+        return;
+      }
+      pkMap[pk] = row[idx];
+    }
+
+    try {
+      const parsedVal: unknown = newValue === '' || newValue.toUpperCase() === 'NULL' ? null : newValue;
+      await api.updateCell(tab.connectionId, {
+        database: tab.database,
+        schema: tab.schema,
+        tableName: tab.tableName,
+        columnName: targetCol.name,
+        newValue: parsedVal,
+        primaryKeyValues: pkMap,
+      });
+      const updatedRows = result.rows.map((r, rIdx) =>
+        rIdx === rowIndex ? r.map((cell, cIdx) => (cIdx === colIndex ? (parsedVal as string | null) : cell)) : r
+      );
+      setResult({ ...result, rows: updatedRows });
+      refreshAudit();
+      notify('success', `Committed inline update on ${tab.tableName}.${targetCol.name}`);
+    } catch (e) {
+      notify('error', e instanceof Error ? e.message : 'Inline cell update failed');
     }
   };
 
@@ -206,6 +255,8 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
     window.addEventListener('mouseup', onUp);
   };
 
+  const canInlineEdit = Boolean(tab.tableName && pkColumns.length > 0 && conn && !conn.readOnly && !result?.masked);
+
   return (
     <div ref={containerRef} className="flex flex-col h-full min-h-0 relative">
       {/* PROD Environment Guardrail Banner */}
@@ -248,9 +299,9 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
             </button>
           )}
 
-          <button onClick={handleExplain} disabled={running} className="lh-btn !h-[26px]" title="Inspect Execution Plan">
+          <button id="btn-explain-sql" onClick={handleExplain} disabled={running} className="lh-btn !h-[26px]" title="Visual Execution Plan Analyzer">
             <Cpu size={13} />
-            Explain
+            Explain Plan
           </button>
 
           <button onClick={handleFormat} className="lh-btn !h-[26px]" title="Format SQL">
@@ -264,18 +315,23 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
           </button>
         </div>
 
-        <div className="flex items-center gap-2 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-          <span>Fetch Limit:</span>
-          <select
-            value={maxRows}
-            onChange={(e) => setMaxRows(Number(e.target.value))}
-            className="lh-input !h-[24px] !w-[92px] !text-[11.5px] font-mono"
-          >
-            <option value={200}>200</option>
-            <option value={1000}>1,000</option>
-            <option value={10000}>10,000</option>
-            <option value={50000}>50,000</option>
-          </select>
+        <div className="flex items-center gap-3 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+          {canInlineEdit && (
+            <span className="text-emerald-400 font-mono text-[10.5px]">Double-click cell to edit</span>
+          )}
+          <div className="flex items-center gap-1.5">
+            <span>Fetch Limit:</span>
+            <select
+              value={maxRows}
+              onChange={(e) => setMaxRows(Number(e.target.value))}
+              className="lh-input !h-[24px] !w-[92px] !text-[11.5px] font-mono"
+            >
+              <option value={200}>200</option>
+              <option value={1000}>1,000</option>
+              <option value={10000}>10,000</option>
+              <option value={50000}>50,000</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -315,7 +371,7 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
         style={{ backgroundColor: 'var(--bg-rail)', borderColor: 'var(--border-subtle)' }}
       />
 
-      {/* Bottom Pane: Results / EXPLAIN / Messages */}
+      {/* Bottom Pane: Results / Visual EXPLAIN / Messages */}
       <div className="flex-1 min-h-0 flex flex-col">
         <div
           className="h-[32px] shrink-0 px-3 border-b flex items-center gap-4 text-[11.5px]"
@@ -323,7 +379,7 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
         >
           {[
             { id: 'results', label: result ? `Results (${result.rows.length})` : 'Results' },
-            { id: 'explain', label: 'Execution Plan' },
+            { id: 'explain', label: explainTree ? 'Execution Plan (Visual)' : 'Execution Plan' },
             { id: 'messages', label: errorMsg ? 'Messages (1 Error)' : 'Messages' },
           ].map((bt) => (
             <button
@@ -343,7 +399,7 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
           {bottomTab === 'results' &&
             (result ? (
               result.columns.length > 0 ? (
-                <VirtualDataGrid result={result} />
+                <VirtualDataGrid result={result} editable={canInlineEdit} onCellEdit={handleCellEdit} />
               ) : (
                 <div className="p-5 font-mono text-[12.5px] text-emerald-400">
                   {result.message || `Done (${result.affectedRows} rows affected in ${result.executionTimeMs}ms)`}
@@ -360,11 +416,11 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
             ))}
 
           {bottomTab === 'explain' &&
-            (explainResult ? (
-              <VirtualDataGrid result={explainResult} />
+            (explainTree ? (
+              <ExplainPlanVisualizer plan={explainTree} />
             ) : (
               <div className="p-5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                Click <strong>Explain</strong> in the toolbar to inspect the database query planner output.
+                Click <strong>Explain Plan</strong> in the toolbar to visualize the query planner tree and full-table-scan diagnostics.
               </div>
             ))}
 
@@ -391,6 +447,8 @@ export function SqlWorkbench({ tab }: { tab: WorkspaceTab }) {
       {pendingGuard && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-[3px] p-4">
           <div
+            role="dialog"
+            aria-modal="true"
             className="w-full max-w-[520px] rounded-xl border overflow-hidden lh-elevated animate-fade-in"
             style={{ borderColor: 'rgba(239, 68, 68, 0.45)' }}
           >

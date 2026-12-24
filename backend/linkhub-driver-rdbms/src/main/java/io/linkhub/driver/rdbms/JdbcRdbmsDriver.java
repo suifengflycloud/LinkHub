@@ -436,6 +436,65 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
     }
 
     @Override
+    public int insertBatch(
+            ResolvedEndpoint endpoint,
+            String database,
+            String schema,
+            String tableName,
+            List<String> columns,
+            List<List<Object>> rows
+    ) {
+        if (columns == null || columns.isEmpty() || rows == null || rows.isEmpty()) {
+            return 0;
+        }
+        DataSourceType type = endpoint.profile().type();
+        ConnectionProfile profile = endpoint.profile();
+        String colList = columns.stream()
+                .map(c -> quoteIdent(c, type, profile))
+                .collect(java.util.stream.Collectors.joining(", "));
+        String placeholders = columns.stream().map(c -> "?").collect(java.util.stream.Collectors.joining(", "));
+        String sql = "INSERT INTO " + quoteIdent(tableName, type, profile)
+                + " (" + colList + ") VALUES (" + placeholders + ")";
+
+        try (Connection conn = getOrCreatePool(endpoint, database).getConnection()) {
+            boolean originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            int inserted = 0;
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                int batchCount = 0;
+                for (List<Object> row : rows) {
+                    for (int i = 0; i < columns.size(); i++) {
+                        Object val = i < row.size() ? row.get(i) : null;
+                        ps.setObject(i + 1, val);
+                    }
+                    ps.addBatch();
+                    batchCount++;
+                    if (batchCount >= 500) {
+                        int[] counts = ps.executeBatch();
+                        for (int c : counts) inserted += (c >= 0 ? c : 1);
+                        batchCount = 0;
+                    }
+                }
+                if (batchCount > 0) {
+                    int[] counts = ps.executeBatch();
+                    for (int c : counts) inserted += (c >= 0 ? c : 1);
+                }
+                conn.commit();
+                return inserted;
+            } catch (Exception e) {
+                try { conn.rollback(); } catch (SQLException ignored) {}
+                throw new LinkHubException("BATCH_IMPORT_ERROR", "Batch insert rolled back: " + rootMessage(e), e);
+            } finally {
+                try { conn.setAutoCommit(originalAutoCommit); } catch (SQLException ignored) {}
+            }
+        } catch (LinkHubException e) {
+            throw e;
+        } catch (SQLException e) {
+            throw new LinkHubException("BATCH_IMPORT_ERROR", "Failed to open connection for import: " + rootMessage(e), e);
+        }
+    }
+
+    @Override
     public void closeConnection(String connectionId) {
         pools.entrySet().removeIf(entry -> {
             if (entry.getKey().startsWith(connectionId + "::")) {

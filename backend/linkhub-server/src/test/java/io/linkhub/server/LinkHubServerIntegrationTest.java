@@ -7,14 +7,24 @@ import io.linkhub.common.exception.SecurityGuardException;
 import io.linkhub.common.model.ConnectionProfile;
 import io.linkhub.common.model.QueryExecuteRequest;
 import io.linkhub.common.model.QueryResult;
+import io.linkhub.common.model.VectorSearchHit;
+import io.linkhub.core.DataTransferService;
 import io.linkhub.core.DriverRegistry;
+import io.linkhub.core.ErDiagramService;
+import io.linkhub.core.ExplainAnalyzerService;
 import io.linkhub.core.LinkHubWorkspaceService;
+import io.linkhub.core.SchemaDiffService;
+import io.linkhub.core.VectorProjectionService;
 import io.linkhub.storage.AuditLogRepository;
 import io.linkhub.storage.GlobalSearchRepository;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import java.nio.file.Path;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -32,17 +42,15 @@ class LinkHubServerIntegrationTest {
         registry.add("linkhub.security.dev-mode", () -> "true");
     }
 
-    @Autowired
-    LinkHubWorkspaceService workspaceService;
-
-    @Autowired
-    DriverRegistry driverRegistry;
-
-    @Autowired
-    AuditLogRepository auditLogRepository;
-
-    @Autowired
-    GlobalSearchRepository searchRepository;
+    @Autowired LinkHubWorkspaceService workspaceService;
+    @Autowired DriverRegistry driverRegistry;
+    @Autowired AuditLogRepository auditLogRepository;
+    @Autowired GlobalSearchRepository searchRepository;
+    @Autowired ErDiagramService erDiagramService;
+    @Autowired SchemaDiffService schemaDiffService;
+    @Autowired ExplainAnalyzerService explainAnalyzerService;
+    @Autowired VectorProjectionService vectorProjectionService;
+    @Autowired DataTransferService dataTransferService;
 
     @Test
     void allNineteenDataSourceDriversAreRegistered() {
@@ -94,6 +102,62 @@ class LinkHubServerIntegrationTest {
         assertFalse(hits.isEmpty());
 
         // 5. Verify hash-chained audit trail integrity
+        assertTrue(auditLogRepository.verifyChainIntegrity());
+    }
+
+    @Test
+    void phase3ErDiagramSchemaDiffExplainPcaAndTransfer() throws Exception {
+        List<ConnectionProfile> connections = workspaceService.listConnections();
+        ConnectionProfile devDemo = connections.stream().filter(c -> !c.readOnly()).findFirst().orElseThrow();
+        ConnectionProfile prodDemo = connections.stream().filter(ConnectionProfile::readOnly).findFirst().orElseThrow();
+
+        // 1. ER Diagram with foreign key edges
+        var er = erDiagramService.buildErDiagram(devDemo.id(), "main", null);
+        assertEquals(4, er.tables().size());
+        assertTrue(er.relationships().size() >= 3, "Should detect orders->users and order_items->orders/products FKs");
+
+        // 2. Cross-connection Schema Diff
+        var diff = schemaDiffService.compare(devDemo.id(), "main", null, prodDemo.id(), "main", null);
+        assertEquals(4, diff.summary().identicalTables());
+        assertEquals(0, diff.summary().modifiedTables());
+
+        // 3. Visual EXPLAIN Tree Analyzer
+        var plan = explainAnalyzerService.analyzeExplain(new QueryExecuteRequest(
+                devDemo.id(), "main", null,
+                "SELECT o.order_no, u.full_name FROM orders o JOIN users u ON u.id = o.user_id WHERE o.status = 'PAID'",
+                100, 0, false, false, null
+        ));
+        assertFalse(plan.roots().isEmpty());
+        assertFalse(plan.recommendations().isEmpty());
+
+        // 4. Vector 2D PCA Projection
+        var pca = vectorProjectionService.projectTo2D(
+                List.of(1.0, 0.2, 0.5, -0.3, 0.8, 0.1),
+                List.of(
+                        new VectorSearchHit("doc-1", 0.96, Map.of("title", "Vector DB"), List.of(0.95, 0.25, 0.45, -0.25, 0.78, 0.12)),
+                        new VectorSearchHit("doc-2", 0.72, Map.of("title", "SQL Engine"), List.of(0.3, -0.8, 0.1, 0.6, 0.2, -0.5)),
+                        new VectorSearchHit("doc-3", 0.88, Map.of("title", "Hybrid Search"), List.of(0.82, 0.1, 0.62, -0.1, 0.65, 0.2))
+                )
+        );
+        assertEquals("PCA (Dual Gram 2D)", pca.method());
+        assertEquals(4, pca.points().size());
+        assertTrue(pca.varianceExplainedPct() > 50.0);
+
+        // 5. Streaming SQL Export & Transactional CSV Batch Import
+        ByteArrayOutputStream exportOut = new ByteArrayOutputStream();
+        dataTransferService.exportTable(devDemo.id(), "main", null, "products", "sql", 50, false, exportOut);
+        String sqlDump = exportOut.toString(StandardCharsets.UTF_8);
+        assertTrue(sqlDump.contains("INSERT INTO \"products\""));
+
+        String csvPayload = """
+                sku,name,category,unit_price,stock_qty,rating,updated_at
+                SKU-P3-99,LinkHub Quantum Router,Networking,999.50,42,4.99,2026-12-24T10:00:00Z
+                """;
+        var importRes = dataTransferService.importData(
+                devDemo.id(), "main", null, "products", "csv",
+                new ByteArrayInputStream(csvPayload.getBytes(StandardCharsets.UTF_8))
+        );
+        assertEquals(1, importRes.insertedRows());
         assertTrue(auditLogRepository.verifyChainIntegrity());
     }
 }

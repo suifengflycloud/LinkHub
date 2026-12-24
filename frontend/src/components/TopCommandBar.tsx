@@ -1,11 +1,13 @@
 import {
+  ArrowLeftRight,
   Command,
   Eye,
   EyeOff,
+  GitCompareArrows,
   Lock,
   Moon,
+  Network,
   Plus,
-  Shield,
   ShieldAlert,
   ShieldCheck,
   Sun,
@@ -23,6 +25,9 @@ export function TopCommandBar() {
     setCommandPaletteOpen,
     openConnectionModal,
     setVaultModalOpen,
+    openErDiagram,
+    openSchemaDiff,
+    openDataTransferModal,
     vaultStatus,
     tabs,
     activeTabId,
@@ -33,6 +38,10 @@ export function TopCommandBar() {
 
   const activeTab = tabs.find((t) => t.id === activeTabId);
   const activeConn = activeTab ? connections.find((c) => c.id === activeTab.connectionId) : null;
+  const primaryRdbms =
+    (activeConn?.category === 'RDBMS' ? activeConn : null) ||
+    connections.find((c) => c.category === 'RDBMS') ||
+    null;
 
   const handleToggleReadOnly = async () => {
     if (!activeConn) return;
@@ -88,7 +97,7 @@ export function TopCommandBar() {
                     : '#10b981',
               }}
             />
-            <span className="text-[12px] font-medium truncate max-w-[200px]" style={{ color: 'var(--text-primary)' }}>
+            <span className="text-[12px] font-medium truncate max-w-[180px]" style={{ color: 'var(--text-primary)' }}>
               {activeConn.name}
             </span>
             <span
@@ -122,7 +131,7 @@ export function TopCommandBar() {
       <button
         id="btn-command-palette"
         onClick={() => setCommandPaletteOpen(true)}
-        className="hidden md:flex items-center justify-between w-[340px] h-[28px] px-2.5 rounded-md border text-[12px] transition-colors cursor-pointer"
+        className="hidden xl:flex items-center justify-between w-[290px] h-[28px] px-2.5 rounded-md border text-[12px] transition-colors cursor-pointer"
         style={{
           backgroundColor: 'var(--bg-canvas)',
           borderColor: 'var(--border-subtle)',
@@ -131,7 +140,7 @@ export function TopCommandBar() {
       >
         <span className="flex items-center gap-2 truncate">
           <Command size={12} />
-          <span>Search connections, scripts, SQL history...</span>
+          <span>Search connections, SQL...</span>
         </span>
         <kbd
           className="text-[10px] font-mono px-1.5 py-0.5 rounded border"
@@ -141,8 +150,48 @@ export function TopCommandBar() {
         </kbd>
       </button>
 
-      {/* Right: Security Controls & New Connection */}
-      <div className="flex items-center gap-1.5">
+      {/* Right: Phase 3 Studio Tools, Security Controls & New Connection */}
+      <div className="flex items-center gap-1">
+        {primaryRdbms && (
+          <button
+            id="btn-er-diagram"
+            onClick={() => openErDiagram(primaryRdbms, activeTab?.database || primaryRdbms.databaseName || 'main')}
+            className="lh-btn"
+            title="Open Interactive ER Diagram"
+          >
+            <Network size={13} className="text-sky-400" />
+            <span className="hidden lg:inline">ER</span>
+          </button>
+        )}
+
+        <button
+          id="btn-schema-diff"
+          onClick={openSchemaDiff}
+          className="lh-btn"
+          title="Cross-Database Schema Diff & Migration Planner"
+        >
+          <GitCompareArrows size={13} className="text-sky-400" />
+          <span className="hidden lg:inline">Diff</span>
+        </button>
+
+        <button
+          id="btn-data-transfer"
+          onClick={() =>
+            openDataTransferModal({
+              connectionId: primaryRdbms?.id,
+              database: activeTab?.database || primaryRdbms?.databaseName || 'main',
+              tableName: activeTab?.tableName,
+            })
+          }
+          className="lh-btn"
+          title="Batch Data Import / Export (CSV, JSON, SQL)"
+        >
+          <ArrowLeftRight size={13} className="text-emerald-400" />
+          <span className="hidden xl:inline">Transfer</span>
+        </button>
+
+        <div className="w-px h-4 mx-0.5" style={{ backgroundColor: 'var(--border-subtle)' }} />
+
         <button
           id="btn-privacy-mask"
           onClick={toggleMaskSensitiveData}
@@ -150,7 +199,6 @@ export function TopCommandBar() {
           title={maskSensitiveData ? 'PII Privacy Masking Active' : 'PII Privacy Masking Off'}
         >
           {maskSensitiveData ? <EyeOff size={14} /> : <Eye size={14} />}
-          <span className="hidden lg:inline">{maskSensitiveData ? 'PII Masked' : 'Raw PII'}</span>
         </button>
 
         <button
@@ -164,9 +212,6 @@ export function TopCommandBar() {
           ) : (
             <ShieldAlert size={14} className="text-red-400" />
           )}
-          <span className="hidden lg:inline font-mono text-[11px]">
-            {vaultStatus?.unlocked ? 'Vault' : 'Locked'}
-          </span>
         </button>
 
         <button
@@ -184,7 +229,7 @@ export function TopCommandBar() {
           className="lh-btn lh-btn-primary ml-1"
         >
           <Plus size={14} />
-          <span>New Connection</span>
+          <span>New</span>
         </button>
       </div>
     </header>

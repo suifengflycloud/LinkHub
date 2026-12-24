@@ -25,7 +25,10 @@
   - `linkhub-driver-ssh`: Apache MINA SSHD PTY shell, SFTP browser, telemetry, and local port-forwarding tunnel manager
 - **Frontend (`frontend/`)** — **React 19 + TypeScript 5 + Vite 6 + Tailwind CSS v4**:
   - Obsidian Dark & Porcelain Light desktop studio themes
-  - Monaco SQL IDE, `@tanstack/react-virtual` high-performance data grid, `xterm.js` SSH workbench, NoSQL/Vector/Object Storage workbenches, `⌘K` SQLite FTS5 global command palette
+  - Monaco SQL IDE with **Visual EXPLAIN Plan Tree** & full-table-scan bottleneck diagnostics
+  - `@tanstack/react-virtual` high-performance data grid with **PK-backed inline cell editing**, PII masking, and CSV/JSON export
+  - **Interactive ER Diagram Studio** (`@xyflow/react` + Mermaid/JSON export) & **Cross-Database Schema Diff & Migration Planner**
+  - **2D PCA Vector Space Scatter Map** for Qdrant / Milvus / PgVector, **Cloud Object Storage Workbench** (Aliyun OSS & Tencent COS), `xterm.js` SSH/SFTP workbench, **Streaming Batch Data Import/Export**, and `⌘K` SQLite FTS5 command palette
 - **Desktop Host (`desktop/`)** — **Tauri 2 (Rust)**:
   - Spawns the Java 21 backend as a managed Sidecar bound strictly to `127.0.0.1` on an ephemeral port with a per-launch CSPRNG 256-bit IPC token.
 

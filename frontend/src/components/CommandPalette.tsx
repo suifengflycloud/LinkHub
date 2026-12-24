@@ -1,5 +1,17 @@
 import { useEffect, useState } from 'react';
-import { Clock, Database, EyeOff, FileCode2, Lock, Plus, Search, Sun } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Clock,
+  Database,
+  EyeOff,
+  FileCode2,
+  GitCompareArrows,
+  Lock,
+  Network,
+  Plus,
+  Search,
+  Sun,
+} from 'lucide-react';
 import { api } from '../lib/api';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import type { GlobalSearchHit } from '../types/linkhub';
@@ -13,6 +25,9 @@ export function CommandPalette() {
     openConnectionWorkspace,
     openTab,
     openConnectionModal,
+    openErDiagram,
+    openSchemaDiff,
+    openDataTransferModal,
     toggleMaskSensitiveData,
     toggleTheme,
     setVaultModalOpen,
@@ -161,7 +176,38 @@ export function CommandPalette() {
                 className="w-full text-left px-3 py-2 rounded-lg flex items-center gap-2.5 hover:bg-sky-500/10 cursor-pointer"
               >
                 <Plus size={14} className="text-sky-400" />
-                <span>Create New Database / Vector / SSH Connection</span>
+                <span>Create New Database / Vector / OSS / SSH Connection</span>
+              </button>
+              <button
+                onClick={() => {
+                  setCommandPaletteOpen(false);
+                  const firstDb = connections.find((c) => c.category === 'RDBMS');
+                  if (firstDb) openErDiagram(firstDb, firstDb.databaseName || 'main');
+                }}
+                className="w-full text-left px-3 py-2 rounded-lg flex items-center gap-2.5 hover:bg-sky-500/10 cursor-pointer"
+              >
+                <Network size={14} className="text-sky-400" />
+                <span>Open Interactive ER Diagram Studio</span>
+              </button>
+              <button
+                onClick={() => {
+                  setCommandPaletteOpen(false);
+                  openSchemaDiff();
+                }}
+                className="w-full text-left px-3 py-2 rounded-lg flex items-center gap-2.5 hover:bg-sky-500/10 cursor-pointer"
+              >
+                <GitCompareArrows size={14} className="text-amber-400" />
+                <span>Open Cross-Database Schema Diff & Migration Planner</span>
+              </button>
+              <button
+                onClick={() => {
+                  setCommandPaletteOpen(false);
+                  openDataTransferModal();
+                }}
+                className="w-full text-left px-3 py-2 rounded-lg flex items-center gap-2.5 hover:bg-sky-500/10 cursor-pointer"
+              >
+                <ArrowLeftRight size={14} className="text-emerald-400" />
+                <span>Batch Data Import / Export (CSV, JSON, SQL Dump)</span>
               </button>
               <button
                 onClick={() => {

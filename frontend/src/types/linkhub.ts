@@ -306,6 +306,100 @@ export interface PresignedUrlResult {
   expiresInSeconds: number;
 }
 
+export interface ErTableNode {
+  id: string;
+  tableName: string;
+  tableType: string;
+  estimatedRows: number | null;
+  x: number;
+  y: number;
+  columns: TableDetails['columns'];
+}
+
+export interface ErRelationEdge {
+  id: string;
+  sourceTable: string;
+  sourceColumn: string;
+  targetTable: string;
+  targetColumn: string;
+  constraintName: string | null;
+}
+
+export interface ErDiagramModel {
+  connectionId: string;
+  database: string;
+  schema: string;
+  tables: ErTableNode[];
+  relationships: ErRelationEdge[];
+}
+
+export interface SchemaDiffReport {
+  sourceLabel: string;
+  targetLabel: string;
+  summary: {
+    addedTables: number;
+    removedTables: number;
+    modifiedTables: number;
+    identicalTables: number;
+  };
+  tableDiffs: {
+    tableName: string;
+    status: 'ADDED' | 'REMOVED' | 'MODIFIED' | 'IDENTICAL';
+    columnDiffs: {
+      columnName: string;
+      status: 'ADDED' | 'REMOVED' | 'MODIFIED';
+      sourceSpec: string | null;
+      targetSpec: string | null;
+    }[];
+    indexChanges: string[];
+    suggestedSql: string;
+  }[];
+  migrationSql: string;
+}
+
+export interface ExplainPlanNode {
+  id: string;
+  operation: string;
+  relation: string | null;
+  accessType: 'INDEX' | 'FULL_SCAN' | 'JOIN' | 'SORT' | 'FILTER' | 'OTHER';
+  indexName: string | null;
+  estimatedCost: number | null;
+  estimatedRows: number | null;
+  detail: string;
+  warning: string | null;
+  children: ExplainPlanNode[];
+}
+
+export interface ExplainPlanTree {
+  dialect: string;
+  hasFullTableScan: boolean;
+  recommendations: string[];
+  roots: ExplainPlanNode[];
+  rawOutput: string;
+}
+
+export interface VectorProjectionResult {
+  method: string;
+  originalDimension: number;
+  varianceExplainedPct: number;
+  points: {
+    id: string;
+    isQuery: boolean;
+    x: number;
+    y: number;
+    score: number;
+    payload: Record<string, unknown>;
+  }[];
+}
+
+export interface DataImportResult {
+  tableName: string;
+  totalRowsParsed: number;
+  insertedRows: number;
+  durationMs: number;
+  columnsMapped: string[];
+}
+
 export interface SystemHealth {
   status: string;
   engine: string;
@@ -316,7 +410,15 @@ export interface SystemHealth {
   vault: VaultStatus;
 }
 
-export type TabKind = 'sql' | 'table-structure' | 'ssh' | 'nosql' | 'vector' | 'object-storage';
+export type TabKind =
+  | 'sql'
+  | 'table-structure'
+  | 'ssh'
+  | 'nosql'
+  | 'vector'
+  | 'object-storage'
+  | 'er-diagram'
+  | 'schema-diff';
 
 export interface WorkspaceTab {
   id: string;
