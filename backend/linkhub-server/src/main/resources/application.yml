@@ -1,0 +1,33 @@
+server:
+  address: 127.0.0.1
+  port: ${LINKHUB_PORT:18420}
+  compression:
+    enabled: true
+    mime-types: application/json,text/plain,application/javascript,text/css
+
+spring:
+  application:
+    name: linkhub-engine
+  threads:
+    virtual:
+      enabled: true
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 50MB
+
+linkhub:
+  storage:
+    data-dir: ${LINKHUB_DATA_DIR:}
+  security:
+    session-token: ${LINKHUB_SESSION_TOKEN:}
+    dev-mode: ${LINKHUB_DEV_MODE:true}
+
+logging:
+  level:
+    root: INFO
+    io.linkhub: INFO
+    org.apache.sshd: WARN

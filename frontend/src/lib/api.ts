@@ -1,0 +1,319 @@
+import type {
+  ApiResponse,
+  AuditLogEntry,
+  ConnectionProfile,
+  ConnectionSaveRequest,
+  ConnectionTestResult,
+  DatabaseObjectSummary,
+  GlobalSearchHit,
+  NoSqlKeyEntry,
+  QueryHistoryEntry,
+  QueryResult,
+  SavedScript,
+  ServerMetrics,
+  SqlSafetyReport,
+  SshFileEntry,
+  SystemHealth,
+  TableDetails,
+  VaultStatus,
+  VectorCollectionInfo,
+  VectorSearchHit,
+} from '../types/linkhub';
+
+let sessionToken: string | null = null;
+let apiBase = '';
+let wsBase = '';
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: {
+      invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  }
+}
+
+export class ApiError extends Error {
+  code: string;
+  data?: unknown;
+  status: number;
+
+  constructor(code: string, message: string, status: number, data?: unknown) {
+    super(message);
+    this.code = code;
+    this.status = status;
+    this.data = data;
+  }
+}
+
+export async function initializeClientSession(): Promise<void> {
+  if (sessionToken) return;
+
+  // 1. Desktop Tauri 2 IPC Sidecar handshake (production path)
+  if (window.__TAURI_INTERNALS__?.invoke) {
+    try {
+      const cfg = await window.__TAURI_INTERNALS__.invoke<{
+        base_url: string;
+        ws_url: string;
+        session_token: string;
+      }>('get_backend_config');
+      apiBase = cfg.base_url;
+      wsBase = cfg.ws_url;
+      sessionToken = cfg.session_token;
+      return;
+    } catch {
+      // Fallback to dev proxy bootstrap below
+    }
+  }
+
+  // 2. Local browser dev preview handshake
+  const res = await fetch('/api/v1/system/dev-bootstrap');
+  const json = (await res.json()) as ApiResponse<{ token: string; devMode: boolean }>;
+  if (json.success && json.data?.token) {
+    sessionToken = json.data.token;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsBase = `${proto}//${window.location.host}`;
+  }
+}
+
+export function getWebSocketSshUrl(connectionId: string, cols: number, rows: number): string {
+  const base = wsBase || `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
+  const params = new URLSearchParams({
+    connectionId,
+    cols: String(cols),
+    rows: String(rows),
+    token: sessionToken || '',
+  });
+  return `${base}/ws/ssh?${params.toString()}`;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if (!sessionToken && path !== '/api/v1/system/health') {
+    await initializeClientSession();
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (sessionToken) {
+    headers['X-LinkHub-Token'] = sessionToken;
+  }
+
+  const response = await fetch(`${apiBase}${path}`, {
+    ...init,
+    headers,
+  });
+
+  const rawText = await response.text();
+  let payload: ApiResponse<T> | null = null;
+  try {
+    payload = rawText ? (JSON.parse(rawText) as ApiResponse<T>) : null;
+  } catch {
+    throw new ApiError('NON_JSON_RESPONSE', rawText.slice(0, 200) || `HTTP ${response.status}`, response.status);
+  }
+  if (!response.ok || !payload || !payload.success) {
+    throw new ApiError(
+      payload?.code || 'HTTP_ERROR',
+      payload?.message || `Request failed (${response.status})`,
+      response.status,
+      payload?.data
+    );
+  }
+  return payload.data;
+}
+
+export const api = {
+  // System & Security
+  getHealth: () => request<SystemHealth>('/api/v1/system/health'),
+  getVaultStatus: () => request<VaultStatus>('/api/v1/vault/status'),
+  lockVault: () => request<VaultStatus>('/api/v1/vault/lock', { method: 'POST' }),
+  unlockVault: (passphrase?: string) =>
+    request<VaultStatus>('/api/v1/vault/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase: passphrase || '' }),
+    }),
+  setVaultPassphrase: (passphrase: string, autoLockMinutes: number) =>
+    request<VaultStatus>('/api/v1/vault/passphrase', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase, autoLockMinutes }),
+    }),
+  getAuditLogs: (limit = 100) =>
+    request<{ chainIntact: boolean; entries: AuditLogEntry[] }>(`/api/v1/audit?limit=${limit}`),
+  globalSearch: (q: string) =>
+    request<GlobalSearchHit[]>(`/api/v1/search?q=${encodeURIComponent(q)}&limit=12`),
+
+  // Connections
+  listConnections: () => request<ConnectionProfile[]>('/api/v1/connections'),
+  saveConnection: (req: ConnectionSaveRequest) =>
+    request<ConnectionProfile>('/api/v1/connections', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  deleteConnection: (id: string) =>
+    request<void>(`/api/v1/connections/${id}`, { method: 'DELETE' }),
+  toggleReadOnly: (id: string, readOnly: boolean) =>
+    request<ConnectionProfile>(`/api/v1/connections/${id}/read-only`, {
+      method: 'PATCH',
+      body: JSON.stringify({ readOnly }),
+    }),
+  testTransientConnection: (req: ConnectionSaveRequest) =>
+    request<ConnectionTestResult>('/api/v1/connections/test', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  testSavedConnection: (id: string) =>
+    request<ConnectionTestResult>(`/api/v1/connections/${id}/test`, { method: 'POST' }),
+
+  // RDBMS
+  listDatabases: (connectionId: string) =>
+    request<string[]>(`/api/v1/rdbms/${connectionId}/databases`),
+  listTables: (connectionId: string, database?: string, schema?: string) => {
+    const params = new URLSearchParams();
+    if (database) params.set('database', database);
+    if (schema) params.set('schema', schema);
+    return request<DatabaseObjectSummary[]>(`/api/v1/rdbms/${connectionId}/tables?${params.toString()}`);
+  },
+  getTableDetails: (connectionId: string, tableName: string, database?: string, schema?: string) => {
+    const params = new URLSearchParams();
+    if (database) params.set('database', database);
+    if (schema) params.set('schema', schema);
+    return request<TableDetails>(
+      `/api/v1/rdbms/${connectionId}/tables/${encodeURIComponent(tableName)}?${params.toString()}`
+    );
+  },
+  checkSqlSafety: (connectionId: string, sql: string) =>
+    request<SqlSafetyReport>('/api/v1/rdbms/safety-check', {
+      method: 'POST',
+      body: JSON.stringify({ connectionId, sql }),
+    }),
+  executeQuery: (payload: {
+    connectionId: string;
+    database?: string;
+    schema?: string;
+    sql: string;
+    maxRows?: number;
+    maskSensitiveData?: boolean;
+    confirmedHighRisk?: boolean;
+    executionId?: string;
+  }) =>
+    request<QueryResult>('/api/v1/rdbms/query', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  explainQuery: (payload: {
+    connectionId: string;
+    database?: string;
+    schema?: string;
+    sql: string;
+    executionId?: string;
+  }) =>
+    request<QueryResult>('/api/v1/rdbms/explain', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelQuery: (connectionId: string, executionId: string) =>
+    request<{ cancelled: boolean }>(`/api/v1/rdbms/${connectionId}/cancel/${executionId}`, {
+      method: 'POST',
+    }),
+  updateCell: (
+    connectionId: string,
+    payload: {
+      database?: string;
+      schema?: string;
+      tableName: string;
+      columnName: string;
+      newValue: unknown;
+      primaryKeyValues: Record<string, unknown>;
+    }
+  ) =>
+    request<{ updatedRows: number }>(`/api/v1/rdbms/${connectionId}/cell-update`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // NoSQL
+  scanNoSqlKeys: (connectionId: string, pattern = '*', limit = 200) =>
+    request<NoSqlKeyEntry[]>(
+      `/api/v1/nosql/${connectionId}/keys?pattern=${encodeURIComponent(pattern)}&limit=${limit}`
+    ),
+  getNoSqlKey: (connectionId: string, key: string) =>
+    request<NoSqlKeyEntry>(`/api/v1/nosql/${connectionId}/key?key=${encodeURIComponent(key)}`),
+  setNoSqlKey: (connectionId: string, key: string, value: string, ttlSeconds?: number | null) =>
+    request<void>(`/api/v1/nosql/${connectionId}/key`, {
+      method: 'POST',
+      body: JSON.stringify({ key, value, ttlSeconds }),
+    }),
+  deleteNoSqlKey: (connectionId: string, key: string) =>
+    request<{ deleted: boolean }>(`/api/v1/nosql/${connectionId}/key?key=${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    }),
+  execNoSqlCommand: (connectionId: string, command: string) =>
+    request<{ output: string }>(`/api/v1/nosql/${connectionId}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    }),
+  getNoSqlInfo: (connectionId: string) =>
+    request<Record<string, string>>(`/api/v1/nosql/${connectionId}/info`),
+
+  // Vector DB
+  listVectorCollections: (connectionId: string) =>
+    request<VectorCollectionInfo[]>(`/api/v1/vector/${connectionId}/collections`),
+  searchVectors: (payload: {
+    connectionId: string;
+    collectionName: string;
+    vector: number[];
+    topK: number;
+    withPayload: boolean;
+    withVector: boolean;
+  }) =>
+    request<VectorSearchHit[]>('/api/v1/vector/search', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // SSH / SFTP
+  listSftpDir: (connectionId: string, path = '.') =>
+    request<SshFileEntry[]>(`/api/v1/ssh/${connectionId}/sftp/list?path=${encodeURIComponent(path)}`),
+  readSftpFile: (connectionId: string, path: string) =>
+    request<{ path: string; content: string }>(
+      `/api/v1/ssh/${connectionId}/sftp/file?path=${encodeURIComponent(path)}`
+    ),
+  writeSftpFile: (connectionId: string, path: string, content: string) =>
+    request<void>(`/api/v1/ssh/${connectionId}/sftp/file`, {
+      method: 'POST',
+      body: JSON.stringify({ path, content }),
+    }),
+  mkdirSftp: (connectionId: string, path: string) =>
+    request<void>(`/api/v1/ssh/${connectionId}/sftp/mkdir`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  deleteSftp: (connectionId: string, path: string, directory: boolean) =>
+    request<void>(
+      `/api/v1/ssh/${connectionId}/sftp?path=${encodeURIComponent(path)}&directory=${directory}`,
+      { method: 'DELETE' }
+    ),
+  getServerMetrics: (connectionId: string) =>
+    request<ServerMetrics>(`/api/v1/ssh/${connectionId}/metrics`),
+
+  // Scripts & History
+  listScripts: () => request<SavedScript[]>('/api/v1/scripts'),
+  saveScript: (payload: {
+    id?: string;
+    title: string;
+    folder?: string;
+    connectionId?: string | null;
+    dialect?: string;
+    content: string;
+    description?: string;
+  }) =>
+    request<SavedScript>('/api/v1/scripts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteScript: (id: string) => request<void>(`/api/v1/scripts/${id}`, { method: 'DELETE' }),
+  listHistory: (connectionId?: string, limit = 100) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (connectionId) params.set('connectionId', connectionId);
+    return request<QueryHistoryEntry[]>(`/api/v1/history?${params.toString()}`);
+  },
+};
