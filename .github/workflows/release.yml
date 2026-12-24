@@ -60,26 +60,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon (arm64)
+          - label: macOS (Apple Silicon & Intel)
             os: macos-15
             rust_target: aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin, x86_64-apple-darwin
             java_arch: arm64
+            secondary_rust_target: x86_64-apple-darwin
+            secondary_java_arch: x64
             bundle_args: ''
-            artifact_name: linkhub-macos-aarch64
+            artifact_name: linkhub-macos
             bundle_glob: |
               desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-          - label: macOS Intel (x64)
-            os: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            java_arch: x64
-            bundle_args: ''
-            artifact_name: linkhub-macos-x64
-            bundle_glob: |
               desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
           - label: Windows (x64)
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             java_arch: x64
+            secondary_rust_target: ''
+            secondary_java_arch: ''
             bundle_args: ''
             artifact_name: linkhub-windows-x64
             bundle_glob: |
@@ -88,7 +87,10 @@ jobs:
           - label: Linux (x64 DEB & RPM)
             os: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
             java_arch: x64
+            secondary_rust_target: ''
+            secondary_java_arch: ''
             bundle_args: '--bundles deb,rpm'
             artifact_name: linkhub-linux-x64
             bundle_glob: |
@@ -112,7 +114,7 @@ jobs:
             libayatana-appindicator3-dev \
             libxdo-dev
 
-      - name: Setup JDK 21 for target architecture (jlink bundled JRE)
+      - name: Setup JDK 21 for primary architecture (jlink bundled JRE)
         uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -131,10 +133,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Setup Rust stable & target
+      - name: Setup Rust stable & targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Cache Cargo artifacts
         uses: swatinem/rust-cache@v2
@@ -173,16 +175,37 @@ jobs:
           npm ci
           npm run build
 
-      - name: Stage Engine JAR & build minimal jlink JRE
+      - name: Stage Engine JAR & build minimal jlink JRE (primary arch)
         run: python scripts/prepare-desktop-bundle.py
 
-      - name: Install Tauri 2 CLI & build native desktop installers
+      - name: Build primary architecture native desktop installers
         working-directory: desktop
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
           NO_STRIP: 'true'
         run: |
           npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }} --config src-tauri/tauri.ci.conf.json ${{ matrix.bundle_args }}
+
+      - name: Setup JDK 21 for secondary architecture (jlink bundled JRE)
+        if: matrix.secondary_rust_target != ''
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          architecture: ${{ matrix.secondary_java_arch }}
+
+      - name: Stage Engine JAR & build minimal jlink JRE (secondary arch)
+        if: matrix.secondary_rust_target != ''
+        run: python scripts/prepare-desktop-bundle.py
+
+      - name: Build secondary architecture native desktop installers
+        if: matrix.secondary_rust_target != ''
+        working-directory: desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        run: |
+          npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.secondary_rust_target }} --config src-tauri/tauri.ci.conf.json ${{ matrix.bundle_args }}
 
       - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v7
