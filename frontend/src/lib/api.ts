@@ -7,6 +7,9 @@ import type {
   DatabaseObjectSummary,
   GlobalSearchHit,
   NoSqlKeyEntry,
+  ObjectBucketInfo,
+  ObjectListResult,
+  PresignedUrlResult,
   QueryHistoryEntry,
   QueryResult,
   SavedScript,
@@ -294,6 +297,57 @@ export const api = {
     ),
   getServerMetrics: (connectionId: string) =>
     request<ServerMetrics>(`/api/v1/ssh/${connectionId}/metrics`),
+
+  // Cloud Object Storage (Aliyun OSS & Tencent COS)
+  listObjectBuckets: (connectionId: string) =>
+    request<ObjectBucketInfo[]>(`/api/v1/storage/${connectionId}/buckets`),
+  createObjectBucket: (connectionId: string, bucket: string) =>
+    request<void>(`/api/v1/storage/${connectionId}/buckets`, {
+      method: 'POST',
+      body: JSON.stringify({ bucket }),
+    }),
+  listObjects: (connectionId: string, bucket: string, prefix = '', continuationToken?: string) => {
+    const params = new URLSearchParams({ bucket, prefix, maxKeys: '200' });
+    if (continuationToken) params.set('continuationToken', continuationToken);
+    return request<ObjectListResult>(`/api/v1/storage/${connectionId}/objects?${params.toString()}`);
+  },
+  previewObject: (connectionId: string, bucket: string, key: string) =>
+    request<{ bucket: string; key: string; kind: 'text' | 'image'; size: number; content?: string; base64?: string }>(
+      `/api/v1/storage/${connectionId}/object/preview?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}`
+    ),
+  saveTextObject: (connectionId: string, bucket: string, key: string, content: string, contentType?: string) =>
+    request<void>(`/api/v1/storage/${connectionId}/object/text`, {
+      method: 'POST',
+      body: JSON.stringify({ bucket, key, content, contentType: contentType || 'text/plain; charset=utf-8' }),
+    }),
+  uploadObjectFile: async (connectionId: string, bucket: string, key: string, file: File) => {
+    await initializeClientSession();
+    const form = new FormData();
+    form.append('bucket', bucket);
+    form.append('key', key);
+    form.append('file', file);
+    const headers: Record<string, string> = {};
+    if (sessionToken) headers['X-LinkHub-Token'] = sessionToken;
+    const res = await fetch(`${apiBase}/api/v1/storage/${connectionId}/object/upload`, {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    const payload = (await res.json()) as ApiResponse<{ bucket: string; key: string; size: number }>;
+    if (!res.ok || !payload.success) {
+      throw new ApiError(payload.code || 'UPLOAD_ERROR', payload.message || 'Upload failed', res.status);
+    }
+    return payload.data;
+  },
+  deleteObject: (connectionId: string, bucket: string, key: string) =>
+    request<void>(
+      `/api/v1/storage/${connectionId}/object?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}`,
+      { method: 'DELETE' }
+    ),
+  presignObject: (connectionId: string, bucket: string, key: string, expiresInSeconds = 900) =>
+    request<PresignedUrlResult>(
+      `/api/v1/storage/${connectionId}/object/presign?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}&expiresInSeconds=${expiresInSeconds}`
+    ),
 
   // Scripts & History
   listScripts: () => request<SavedScript[]>('/api/v1/scripts'),

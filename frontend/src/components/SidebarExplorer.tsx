@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Cloud,
   Columns3,
   Cpu,
   Database,
@@ -486,6 +487,7 @@ export function SidebarExplorer() {
 
 function ConnTypeIcon({ conn }: { conn: ConnectionProfile }) {
   if (conn.category === 'SSH') return <Terminal size={13} className="text-emerald-400 shrink-0" />;
+  if (conn.category === 'OBJECT_STORAGE') return <Cloud size={13} className="text-sky-400 shrink-0" />;
   if (conn.category === 'VECTOR') return <Cpu size={13} className="text-sky-400 shrink-0" />;
   if (conn.category === 'NOSQL') return <Layers size={13} className="text-amber-400 shrink-0" />;
   return (

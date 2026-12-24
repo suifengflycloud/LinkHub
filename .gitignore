@@ -10,6 +10,7 @@ node_modules/
 dist/
 .vite/
 *.local
+*.tsbuildinfo
 
 # Rust / Tauri
 desktop/src-tauri/target/

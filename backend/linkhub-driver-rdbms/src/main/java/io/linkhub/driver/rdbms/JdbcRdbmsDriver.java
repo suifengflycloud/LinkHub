@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -34,21 +35,34 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * High-performance pooled JDBC engine for MySQL, PostgreSQL, and SQLite.
- * Features lazy HikariCP pool allocation, streaming cursor fetch bounds to prevent OOM,
- * millisecond query cancellation, EXPLAIN execution plans, and parameterized cell updates.
+ * Unified high-performance pooled JDBC engine covering 10 relational databases:
+ * MySQL, PostgreSQL, SQLite, Oracle, SQL Server, ClickHouse,
+ * Dameng DM, OceanBase (MySQL & Oracle modes), TiDB, and KingbaseES.
  */
 @Component
 public class JdbcRdbmsDriver implements RdbmsDriver {
 
     private static final Logger log = LoggerFactory.getLogger(JdbcRdbmsDriver.class);
 
+    private static final Set<DataSourceType> SUPPORTED = Set.of(
+            DataSourceType.MYSQL,
+            DataSourceType.POSTGRESQL,
+            DataSourceType.SQLITE,
+            DataSourceType.ORACLE,
+            DataSourceType.SQLSERVER,
+            DataSourceType.CLICKHOUSE,
+            DataSourceType.DAMENG,
+            DataSourceType.OCEANBASE,
+            DataSourceType.TIDB,
+            DataSourceType.KINGBASE
+    );
+
     private final ConcurrentHashMap<String, HikariDataSource> pools = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Statement> activeStatements = new ConcurrentHashMap<>();
 
     @Override
     public Set<DataSourceType> supportedTypes() {
-        return Set.of(DataSourceType.MYSQL, DataSourceType.POSTGRESQL, DataSourceType.SQLITE);
+        return SUPPORTED;
     }
 
     @Override
@@ -64,11 +78,11 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
                     latency,
                     version,
                     null,
-                    "Connected successfully in " + latency + "ms",
+                    "Connected to " + endpoint.profile().type().getDisplayName() + " in " + latency + "ms",
                     Map.of(
-                            "driver", meta.getDriverName(),
-                            "driverVersion", meta.getDriverVersion(),
-                            "product", meta.getDatabaseProductName()
+                            "driver", nonNull(meta.getDriverName()),
+                            "driverVersion", nonNull(meta.getDriverVersion()),
+                            "product", nonNull(meta.getDatabaseProductName())
                     )
             );
         } catch (Exception e) {
@@ -83,11 +97,20 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         if (type == DataSourceType.SQLITE) {
             return List.of(endpoint.profile().databaseName().isBlank() ? "main" : endpoint.profile().databaseName());
         }
+
         String sql = switch (type) {
-            case MYSQL -> "SHOW DATABASES";
+            case MYSQL, TIDB, CLICKHOUSE -> "SHOW DATABASES";
+            case OCEANBASE -> isOracleTenantMode(endpoint.profile())
+                    ? "SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME"
+                    : "SHOW DATABASES";
             case POSTGRESQL -> "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname";
+            case KINGBASE -> "SELECT datname FROM sys_database WHERE datistemplate = false ORDER BY datname";
+            case ORACLE -> "SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME";
+            case DAMENG -> "SELECT DISTINCT OBJECT_NAME FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'SCH' ORDER BY OBJECT_NAME";
+            case SQLSERVER -> "SELECT name FROM sys.databases WHERE state_desc = 'ONLINE' ORDER BY name";
             default -> throw new LinkHubException("UNSUPPORTED_TYPE", "Unsupported RDBMS type: " + type);
         };
+
         List<String> dbs = new ArrayList<>();
         try (Connection conn = getOrCreatePool(endpoint, null).getConnection();
              Statement stmt = conn.createStatement();
@@ -97,6 +120,17 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
             }
             return dbs;
         } catch (SQLException e) {
+            // Fallback to JDBC DatabaseMetaData catalogs/schemas for restricted privileges or Kingbase PG mode
+            try (Connection conn = getOrCreatePool(endpoint, null).getConnection()) {
+                DatabaseMetaData meta = conn.getMetaData();
+                try (ResultSet rs = (type == DataSourceType.ORACLE || type == DataSourceType.DAMENG)
+                        ? meta.getSchemas() : meta.getCatalogs()) {
+                    while (rs.next()) {
+                        dbs.add(rs.getString(1));
+                    }
+                }
+                if (!dbs.isEmpty()) return dbs;
+            } catch (Exception ignored) {}
             throw new LinkHubException("DB_LIST_ERROR", "Failed to list databases: " + rootMessage(e), e);
         }
     }
@@ -106,80 +140,21 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         DataSourceType type = endpoint.profile().type();
         List<DatabaseObjectSummary> tables = new ArrayList<>();
         try (Connection conn = getOrCreatePool(endpoint, database).getConnection()) {
-            if (type == DataSourceType.SQLITE) {
-                try (Statement st = conn.createStatement();
-                     ResultSet rs = st.executeQuery("""
-                             SELECT name, UPPER(type) AS obj_type
-                             FROM sqlite_master
-                             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
-                             ORDER BY type ASC, name ASC
-                             """)) {
-                    while (rs.next()) {
-                        String name = rs.getString("name");
-                        String objType = rs.getString("obj_type");
-                        Long count = null;
-                        if ("TABLE".equals(objType)) {
-                            count = safeCountSqlite(conn, name);
-                        }
-                        tables.add(new DatabaseObjectSummary(name, objType, "main", count, null));
+            switch (type) {
+                case SQLITE -> listSqliteTables(conn, tables);
+                case MYSQL, TIDB -> listMysqlLikeTables(conn, endpoint, database, tables);
+                case OCEANBASE -> {
+                    if (isOracleTenantMode(endpoint.profile())) {
+                        listOracleLikeTables(conn, endpoint, database, schema, tables);
+                    } else {
+                        listMysqlLikeTables(conn, endpoint, database, tables);
                     }
                 }
-                return tables;
-            }
-
-            if (type == DataSourceType.MYSQL) {
-                String dbName = (database != null && !database.isBlank()) ? database : endpoint.profile().databaseName();
-                try (PreparedStatement ps = conn.prepareStatement("""
-                        SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT
-                        FROM information_schema.TABLES
-                        WHERE TABLE_SCHEMA = ?
-                        ORDER BY TABLE_TYPE ASC, TABLE_NAME ASC
-                        """)) {
-                    ps.setString(1, dbName);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            String rawType = rs.getString("TABLE_TYPE");
-                            String objType = rawType != null && rawType.contains("VIEW") ? "VIEW" : "TABLE";
-                            long rows = rs.getLong("TABLE_ROWS");
-                            tables.add(new DatabaseObjectSummary(
-                                    rs.getString("TABLE_NAME"),
-                                    objType,
-                                    dbName,
-                                    rs.wasNull() ? null : rows,
-                                    rs.getString("TABLE_COMMENT")
-                            ));
-                        }
-                    }
-                }
-                return tables;
-            }
-
-            if (type == DataSourceType.POSTGRESQL) {
-                String targetSchema = (schema != null && !schema.isBlank()) ? schema : "public";
-                try (PreparedStatement ps = conn.prepareStatement("""
-                        SELECT c.relname AS table_name,
-                               CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATVIEW' ELSE 'TABLE' END AS obj_type,
-                               GREATEST(c.reltuples::bigint, 0) AS est_rows,
-                               obj_description(c.oid, 'pg_class') AS comment
-                        FROM pg_class c
-                        JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE n.nspname = ? AND c.relkind IN ('r', 'p', 'v', 'm')
-                        ORDER BY obj_type ASC, c.relname ASC
-                        """)) {
-                    ps.setString(1, targetSchema);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            tables.add(new DatabaseObjectSummary(
-                                    rs.getString("table_name"),
-                                    rs.getString("obj_type"),
-                                    targetSchema,
-                                    rs.getLong("est_rows"),
-                                    rs.getString("comment")
-                            ));
-                        }
-                    }
-                }
-                return tables;
+                case POSTGRESQL, KINGBASE -> listPgLikeTables(conn, schema, tables);
+                case CLICKHOUSE -> listClickHouseTables(conn, endpoint, database, tables);
+                case ORACLE, DAMENG -> listOracleLikeTables(conn, endpoint, database, schema, tables);
+                case SQLSERVER -> listSqlServerTables(conn, schema, tables);
+                default -> listViaJdbcMetadata(conn, database, schema, tables);
             }
             return tables;
         } catch (SQLException e) {
@@ -192,17 +167,16 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         DataSourceType type = endpoint.profile().type();
         try (Connection conn = getOrCreatePool(endpoint, database).getConnection()) {
             DatabaseMetaData meta = conn.getMetaData();
-            String catalog = (type == DataSourceType.MYSQL && database != null && !database.isBlank()) ? database : null;
-            String schemaPattern = (type == DataSourceType.POSTGRESQL)
-                    ? ((schema == null || schema.isBlank()) ? "public" : schema)
-                    : null;
+            String catalog = (isMysqlFamily(type, endpoint.profile()) || type == DataSourceType.SQLSERVER)
+                    && database != null && !database.isBlank() ? database : null;
+            String schemaPattern = resolveSchemaPattern(type, endpoint.profile(), database, schema);
 
             Set<String> pkCols = new HashSet<>();
             try (ResultSet pkRs = meta.getPrimaryKeys(catalog, schemaPattern, tableName)) {
                 while (pkRs.next()) {
                     pkCols.add(pkRs.getString("COLUMN_NAME"));
                 }
-            }
+            } catch (SQLException ignored) {}
 
             List<TableDetails.ColumnSchema> columns = new ArrayList<>();
             try (ResultSet colRs = meta.getColumns(catalog, schemaPattern, tableName, "%")) {
@@ -236,7 +210,8 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
                     idxCols.computeIfAbsent(idxName, k -> new ArrayList<>()).add(colName);
                     idxUnique.put(idxName, !idxRs.getBoolean("NON_UNIQUE"));
                 }
-            }
+            } catch (SQLException ignored) {}
+
             List<TableDetails.IndexSchema> indexes = idxCols.entrySet().stream()
                     .map(e -> new TableDetails.IndexSchema(e.getKey(), idxUnique.getOrDefault(e.getKey(), false), e.getValue(), "BTREE"))
                     .toList();
@@ -253,9 +228,9 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
                             String.valueOf(fkRs.getShort("DELETE_RULE"))
                     ));
                 }
-            }
+            } catch (SQLException ignored) {}
 
-            String ddl = fetchDdl(conn, type, tableName);
+            String ddl = fetchDdl(conn, type, endpoint.profile(), schemaPattern, tableName);
             Long estRows = (type == DataSourceType.SQLITE) ? safeCountSqlite(conn, tableName) : null;
 
             return new TableDetails(
@@ -292,11 +267,16 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
              Statement stmt = conn.createStatement()) {
             activeStatements.put(execId, stmt);
             try {
-                stmt.setMaxRows(safeMaxRows + 1); // +1 sentinel row to detect hasMoreRows cleanly
-                if (endpoint.profile().type() == DataSourceType.MYSQL) {
-                    stmt.setFetchSize(Math.min(500, safeMaxRows));
-                } else if (endpoint.profile().type() == DataSourceType.POSTGRESQL) {
-                    stmt.setFetchSize(500);
+                try {
+                    stmt.setMaxRows(safeMaxRows + 1);
+                } catch (SQLException | AbstractMethodError ignored) {}
+
+                DataSourceType type = endpoint.profile().type();
+                if (type == DataSourceType.MYSQL || type == DataSourceType.TIDB || type == DataSourceType.OCEANBASE) {
+                    try { stmt.setFetchSize(Math.min(500, safeMaxRows)); } catch (Exception ignored) {}
+                } else if (type == DataSourceType.POSTGRESQL || type == DataSourceType.KINGBASE
+                        || type == DataSourceType.ORACLE || type == DataSourceType.DAMENG) {
+                    try { stmt.setFetchSize(500); } catch (Exception ignored) {}
                 }
 
                 boolean hasResultSet = stmt.execute(sql);
@@ -349,7 +329,8 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
                         );
                     }
                 } else {
-                    long updated = stmt.getLargeUpdateCount();
+                    long updated = -1;
+                    try { updated = stmt.getLargeUpdateCount(); } catch (Throwable ignored) {}
                     if (updated < 0) updated = stmt.getUpdateCount();
                     return new QueryResult(
                             execId,
@@ -379,10 +360,19 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         if (cleanSql.endsWith(";")) {
             cleanSql = cleanSql.substring(0, cleanSql.length() - 1);
         }
-        String explainSql = switch (endpoint.profile().type()) {
+        DataSourceType type = endpoint.profile().type();
+        String explainSql = switch (type) {
             case MYSQL -> "EXPLAIN FORMAT=JSON " + cleanSql;
-            case POSTGRESQL -> "EXPLAIN (FORMAT JSON, ANALYZE false) " + cleanSql;
+            case TIDB -> "EXPLAIN FORMAT='verbose' " + cleanSql;
+            case OCEANBASE -> isOracleTenantMode(endpoint.profile())
+                    ? "EXPLAIN PLAN FOR " + cleanSql
+                    : "EXPLAIN FORMAT=JSON " + cleanSql;
+            case POSTGRESQL, KINGBASE -> "EXPLAIN (FORMAT JSON, ANALYZE false) " + cleanSql;
             case SQLITE -> "EXPLAIN QUERY PLAN " + cleanSql;
+            case CLICKHOUSE -> "EXPLAIN PLAN " + cleanSql;
+            case DAMENG -> "EXPLAIN " + cleanSql;
+            case ORACLE -> "EXPLAIN PLAN FOR " + cleanSql;
+            case SQLSERVER -> "SET SHOWPLAN_TEXT ON; " + cleanSql;
             default -> "EXPLAIN " + cleanSql;
         };
         return executeQuery(endpoint, database, schema, explainSql, 500, executionId);
@@ -391,9 +381,7 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
     @Override
     public boolean cancelQuery(String executionId) {
         Statement stmt = activeStatements.get(executionId);
-        if (stmt == null) {
-            return false;
-        }
+        if (stmt == null) return false;
         try {
             stmt.cancel();
             return true;
@@ -416,11 +404,11 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         if (primaryKeyValues == null || primaryKeyValues.isEmpty()) {
             throw new LinkHubException("MISSING_PRIMARY_KEY", "Inline cell update requires primary key values");
         }
-        String q = endpoint.profile().type() == DataSourceType.MYSQL ? "`" : "\"";
+        DataSourceType type = endpoint.profile().type();
         StringBuilder sql = new StringBuilder("UPDATE ")
-                .append(quoteIdent(tableName, q))
+                .append(quoteIdent(tableName, type, endpoint.profile()))
                 .append(" SET ")
-                .append(quoteIdent(columnName, q))
+                .append(quoteIdent(columnName, type, endpoint.profile()))
                 .append(" = ? WHERE ");
 
         List<Object> params = new ArrayList<>();
@@ -429,9 +417,9 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         for (Map.Entry<String, Object> pk : primaryKeyValues.entrySet()) {
             if (i++ > 0) sql.append(" AND ");
             if (pk.getValue() == null) {
-                sql.append(quoteIdent(pk.getKey(), q)).append(" IS NULL");
+                sql.append(quoteIdent(pk.getKey(), type, endpoint.profile())).append(" IS NULL");
             } else {
-                sql.append(quoteIdent(pk.getKey(), q)).append(" = ?");
+                sql.append(quoteIdent(pk.getKey(), type, endpoint.profile())).append(" = ?");
                 params.add(pk.getValue());
             }
         }
@@ -475,12 +463,14 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
     private HikariDataSource createDataSource(ResolvedEndpoint endpoint, String databaseOverride, int maxPoolSize) {
         ConnectionProfile p = endpoint.profile();
         String db = (databaseOverride != null && !databaseOverride.isBlank()) ? databaseOverride : p.databaseName();
+        String host = endpoint.effectiveHost();
+        int port = endpoint.effectivePort() > 0 ? endpoint.effectivePort() : p.type().getDefaultPort();
 
         HikariConfig cfg = new HikariConfig();
-        cfg.setPoolName("linkhub-" + p.type().name().toLowerCase() + "-" + p.id().substring(0, Math.min(8, p.id().length())));
+        cfg.setPoolName("linkhub-" + p.type().name().toLowerCase(Locale.ROOT) + "-" + p.id().substring(0, Math.min(8, p.id().length())));
         cfg.setMaximumPoolSize(p.type() == DataSourceType.SQLITE ? 2 : maxPoolSize);
         cfg.setMinimumIdle(1);
-        cfg.setConnectionTimeout(10_000);
+        cfg.setConnectionTimeout(12_000);
         cfg.setIdleTimeout(180_000);
         cfg.setMaxLifetime(600_000);
 
@@ -489,17 +479,64 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
             case MYSQL -> {
                 String ssl = p.sslEnabled() ? "REQUIRED" : "PREFERRED";
                 url = String.format("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=UTF-8&sslMode=%s&allowPublicKeyRetrieval=true&serverTimezone=UTC",
-                        endpoint.effectiveHost(), endpoint.effectivePort(), db == null ? "" : db, ssl);
-                cfg.setUsername(p.username());
-                cfg.setPassword(endpoint.secrets().password());
+                        host, port, nonNull(db), ssl);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
+            }
+            case TIDB -> {
+                String ssl = p.sslEnabled() ? "VERIFY_IDENTITY" : "PREFERRED";
+                url = String.format("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=UTF-8&sslMode=%s&allowPublicKeyRetrieval=true&serverTimezone=UTC&enabledTLSProtocols=TLSv1.2,TLSv1.3",
+                        host, port, nonNull(db), ssl);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
+            }
+            case OCEANBASE -> {
+                cfg.setDriverClassName("com.oceanbase.jdbc.Driver");
+                String sslParam = p.sslEnabled() ? "&useSSL=true" : "&useSSL=false";
+                String dbPart = nonNull(db);
+                url = String.format("jdbc:oceanbase://%s:%d/%s?useUnicode=true&characterEncoding=UTF-8%s",
+                        host, port, dbPart, sslParam);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case POSTGRESQL -> {
-                String dbPart = (db == null || db.isBlank()) ? "postgres" : db;
+                String dbPart = isBlank(db) ? "postgres" : db;
                 String sslParam = p.sslEnabled() ? "?sslmode=require" : "";
-                url = String.format("jdbc:postgresql://%s:%d/%s%s",
-                        endpoint.effectiveHost(), endpoint.effectivePort(), dbPart, sslParam);
-                cfg.setUsername(p.username());
-                cfg.setPassword(endpoint.secrets().password());
+                url = String.format("jdbc:postgresql://%s:%d/%s%s", host, port, dbPart, sslParam);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
+            }
+            case KINGBASE -> {
+                cfg.setDriverClassName("com.kingbase8.Driver");
+                String dbPart = isBlank(db) ? "test" : db;
+                String sslParam = p.sslEnabled() ? "?ssl=true&sslmode=require" : "";
+                url = String.format("jdbc:kingbase8://%s:%d/%s%s", host, port, dbPart, sslParam);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
+            }
+            case ORACLE -> {
+                cfg.setDriverClassName("oracle.jdbc.OracleDriver");
+                String serviceOrSid = isBlank(db) ? "ORCL" : db;
+                boolean sidMode = "SID".equalsIgnoreCase(option(p, "oracleMode"));
+                url = sidMode
+                        ? String.format("jdbc:oracle:thin:@%s:%d:%s", host, port, serviceOrSid)
+                        : String.format("jdbc:oracle:thin:@//%s:%d/%s", host, port, serviceOrSid);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
+            }
+            case SQLSERVER -> {
+                cfg.setDriverClassName("com.microsoft.sqlserver.jdbc.SQLServerDriver");
+                String dbParam = isBlank(db) ? "" : ";databaseName=" + db;
+                String encrypt = p.sslEnabled() ? "true;trustServerCertificate=false" : "false;trustServerCertificate=true";
+                url = String.format("jdbc:sqlserver://%s:%d%s;encrypt=%s", host, port, dbParam, encrypt);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
+            }
+            case CLICKHOUSE -> {
+                cfg.setDriverClassName("com.clickhouse.jdbc.ClickHouseDriver");
+                String scheme = p.sslEnabled() ? "https" : "http";
+                String dbPart = isBlank(db) ? "default" : db;
+                url = String.format("jdbc:clickhouse:%s://%s:%d/%s", scheme, host, port, dbPart);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
+            }
+            case DAMENG -> {
+                cfg.setDriverClassName("dm.jdbc.driver.DmDriver");
+                String schemaParam = isBlank(db) ? "" : "?schema=" + db;
+                url = String.format("jdbc:dm://%s:%d%s", host, port, schemaParam);
+                setCredentials(cfg, p.username(), endpoint.secrets().password());
             }
             case SQLITE -> {
                 String filePath = !p.host().isBlank() ? p.host() : db;
@@ -512,7 +549,180 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         return new HikariDataSource(cfg);
     }
 
-    private String fetchDdl(Connection conn, DataSourceType type, String tableName) {
+    private void listSqliteTables(Connection conn, List<DatabaseObjectSummary> tables) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("""
+                     SELECT name, UPPER(type) AS obj_type
+                     FROM sqlite_master
+                     WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+                     ORDER BY type ASC, name ASC
+                     """)) {
+            while (rs.next()) {
+                String name = rs.getString("name");
+                String objType = rs.getString("obj_type");
+                Long count = "TABLE".equals(objType) ? safeCountSqlite(conn, name) : null;
+                tables.add(new DatabaseObjectSummary(name, objType, "main", count, null));
+            }
+        }
+    }
+
+    private void listMysqlLikeTables(Connection conn, ResolvedEndpoint endpoint, String database, List<DatabaseObjectSummary> tables)
+            throws SQLException {
+        String dbName = !isBlank(database) ? database : endpoint.profile().databaseName();
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT
+                FROM information_schema.TABLES
+                WHERE TABLE_SCHEMA = ?
+                ORDER BY TABLE_TYPE ASC, TABLE_NAME ASC
+                """)) {
+            ps.setString(1, dbName);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String rawType = rs.getString("TABLE_TYPE");
+                    String objType = rawType != null && rawType.contains("VIEW") ? "VIEW" : "TABLE";
+                    long rows = rs.getLong("TABLE_ROWS");
+                    tables.add(new DatabaseObjectSummary(
+                            rs.getString("TABLE_NAME"),
+                            objType,
+                            dbName,
+                            rs.wasNull() ? null : rows,
+                            rs.getString("TABLE_COMMENT")
+                    ));
+                }
+            }
+        }
+    }
+
+    private void listPgLikeTables(Connection conn, String schema, List<DatabaseObjectSummary> tables) throws SQLException {
+        String targetSchema = !isBlank(schema) ? schema : "public";
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT c.relname AS table_name,
+                       CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATVIEW' ELSE 'TABLE' END AS obj_type,
+                       GREATEST(c.reltuples::bigint, 0) AS est_rows,
+                       obj_description(c.oid, 'pg_class') AS comment
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = ? AND c.relkind IN ('r', 'p', 'v', 'm')
+                ORDER BY obj_type ASC, c.relname ASC
+                """)) {
+            ps.setString(1, targetSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    tables.add(new DatabaseObjectSummary(
+                            rs.getString("table_name"),
+                            rs.getString("obj_type"),
+                            targetSchema,
+                            rs.getLong("est_rows"),
+                            rs.getString("comment")
+                    ));
+                }
+            }
+        } catch (SQLException e) {
+            listViaJdbcMetadata(conn, null, targetSchema, tables);
+        }
+    }
+
+    private void listClickHouseTables(Connection conn, ResolvedEndpoint endpoint, String database, List<DatabaseObjectSummary> tables)
+            throws SQLException {
+        String dbName = !isBlank(database) ? database : (isBlank(endpoint.profile().databaseName()) ? "default" : endpoint.profile().databaseName());
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT name, engine, total_rows, comment
+                FROM system.tables
+                WHERE database = ?
+                ORDER BY name ASC
+                """)) {
+            ps.setString(1, dbName);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String engine = nonNull(rs.getString("engine"));
+                    String objType = engine.toUpperCase(Locale.ROOT).contains("VIEW") ? "VIEW" : "TABLE";
+                    long rows = rs.getLong("total_rows");
+                    tables.add(new DatabaseObjectSummary(
+                            rs.getString("name"),
+                            objType,
+                            dbName,
+                            rs.wasNull() ? null : rows,
+                            rs.getString("comment")
+                    ));
+                }
+            }
+        }
+    }
+
+    private void listOracleLikeTables(Connection conn, ResolvedEndpoint endpoint, String database, String schema,
+                                      List<DatabaseObjectSummary> tables) throws SQLException {
+        String owner = !isBlank(schema) ? schema : (!isBlank(database) ? database : endpoint.profile().username());
+        String upperOwner = nonNull(owner).toUpperCase(Locale.ROOT);
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT TABLE_NAME, 'TABLE' AS OBJ_TYPE, NUM_ROWS
+                FROM ALL_TABLES
+                WHERE OWNER = ?
+                UNION ALL
+                SELECT VIEW_NAME, 'VIEW' AS OBJ_TYPE, NULL
+                FROM ALL_VIEWS
+                WHERE OWNER = ?
+                ORDER BY 2 ASC, 1 ASC
+                """)) {
+            ps.setString(1, upperOwner);
+            ps.setString(2, upperOwner);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    long rows = rs.getLong(3);
+                    tables.add(new DatabaseObjectSummary(
+                            rs.getString(1),
+                            rs.getString(2),
+                            upperOwner,
+                            rs.wasNull() ? null : rows,
+                            null
+                    ));
+                }
+            }
+        } catch (SQLException e) {
+            listViaJdbcMetadata(conn, null, upperOwner, tables);
+        }
+    }
+
+    private void listSqlServerTables(Connection conn, String schema, List<DatabaseObjectSummary> tables) throws SQLException {
+        String targetSchema = !isBlank(schema) ? schema : "dbo";
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT TABLE_NAME, TABLE_TYPE, TABLE_SCHEMA
+                FROM INFORMATION_SCHEMA.TABLES
+                WHERE TABLE_SCHEMA = ?
+                ORDER BY TABLE_TYPE ASC, TABLE_NAME ASC
+                """)) {
+            ps.setString(1, targetSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String rawType = nonNull(rs.getString("TABLE_TYPE"));
+                    tables.add(new DatabaseObjectSummary(
+                            rs.getString("TABLE_NAME"),
+                            rawType.contains("VIEW") ? "VIEW" : "TABLE",
+                            rs.getString("TABLE_SCHEMA"),
+                            null,
+                            null
+                    ));
+                }
+            }
+        }
+    }
+
+    private void listViaJdbcMetadata(Connection conn, String database, String schema, List<DatabaseObjectSummary> tables)
+            throws SQLException {
+        DatabaseMetaData meta = conn.getMetaData();
+        try (ResultSet rs = meta.getTables(database, schema, "%", new String[]{"TABLE", "VIEW"})) {
+            while (rs.next()) {
+                tables.add(new DatabaseObjectSummary(
+                        rs.getString("TABLE_NAME"),
+                        rs.getString("TABLE_TYPE"),
+                        rs.getString("TABLE_SCHEM"),
+                        null,
+                        rs.getString("REMARKS")
+                ));
+            }
+        }
+    }
+
+    private String fetchDdl(Connection conn, DataSourceType type, ConnectionProfile profile, String schema, String tableName) {
         try {
             if (type == DataSourceType.SQLITE) {
                 try (PreparedStatement ps = conn.prepareStatement("SELECT sql FROM sqlite_master WHERE name = ?")) {
@@ -521,15 +731,29 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
                         if (rs.next()) return rs.getString(1);
                     }
                 }
-            } else if (type == DataSourceType.MYSQL) {
+            } else if (isMysqlFamily(type, profile) || type == DataSourceType.CLICKHOUSE) {
                 try (Statement st = conn.createStatement();
                      ResultSet rs = st.executeQuery("SHOW CREATE TABLE `" + tableName.replace("`", "``") + "`")) {
-                    if (rs.next()) return rs.getString(2);
+                    if (rs.next()) return rs.getMetaData().getColumnCount() >= 2 ? rs.getString(2) : rs.getString(1);
+                }
+            } else if (type == DataSourceType.ORACLE) {
+                try (PreparedStatement ps = conn.prepareStatement("SELECT DBMS_METADATA.GET_DDL('TABLE', ?, ?) FROM DUAL")) {
+                    ps.setString(1, tableName.toUpperCase(Locale.ROOT));
+                    ps.setString(2, nonNull(schema).toUpperCase(Locale.ROOT));
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) return rs.getString(1);
+                    }
+                }
+            } else if (type == DataSourceType.DAMENG) {
+                try (PreparedStatement ps = conn.prepareStatement("SELECT DBMS_METADATA.GET_DDL('TABLE', ?, ?) FROM DUAL")) {
+                    ps.setString(1, tableName);
+                    ps.setString(2, schema);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) return rs.getString(1);
+                    }
                 }
             }
-        } catch (Exception ignored) {
-            // Fall back to synthesized DDL preview
-        }
+        } catch (Exception ignored) {}
         return "-- DDL preview for " + tableName;
     }
 
@@ -540,6 +764,34 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private String resolveSchemaPattern(DataSourceType type, ConnectionProfile p, String database, String schema) {
+        return switch (type) {
+            case POSTGRESQL, KINGBASE -> isBlank(schema) ? "public" : schema;
+            case SQLSERVER -> isBlank(schema) ? "dbo" : schema;
+            case ORACLE, DAMENG -> (!isBlank(schema) ? schema : (!isBlank(database) ? database : p.username())).toUpperCase(Locale.ROOT);
+            case OCEANBASE -> isOracleTenantMode(p) ? (!isBlank(schema) ? schema : p.username()).toUpperCase(Locale.ROOT) : null;
+            default -> null;
+        };
+    }
+
+    private boolean isMysqlFamily(DataSourceType type, ConnectionProfile p) {
+        return type == DataSourceType.MYSQL || type == DataSourceType.TIDB
+                || (type == DataSourceType.OCEANBASE && !isOracleTenantMode(p));
+    }
+
+    private boolean isOracleTenantMode(ConnectionProfile p) {
+        return "ORACLE".equalsIgnoreCase(option(p, "tenantMode"));
+    }
+
+    private String option(ConnectionProfile p, String key) {
+        return (p.extraOptions() == null) ? "" : nonNull(p.extraOptions().get(key));
+    }
+
+    private void setCredentials(HikariConfig cfg, String username, String password) {
+        if (!isBlank(username)) cfg.setUsername(username);
+        if (password != null && !password.isEmpty()) cfg.setPassword(password);
     }
 
     private Object normalizeJdbcValue(Object value) {
@@ -553,11 +805,13 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
         return value.toString();
     }
 
-    private String quoteIdent(String ident, String quote) {
-        if (ident == null || ident.isBlank()) {
-            throw new LinkHubException("INVALID_IDENTIFIER", "Identifier cannot be empty");
+    private String quoteIdent(String ident, DataSourceType type, ConnectionProfile profile) {
+        if (isBlank(ident)) throw new LinkHubException("INVALID_IDENTIFIER", "Identifier cannot be empty");
+        if (type == DataSourceType.SQLSERVER) {
+            return "[" + ident.replace("]", "]]") + "]";
         }
-        return quote + ident.replace(quote, quote + quote) + quote;
+        String q = isMysqlFamily(type, profile) || type == DataSourceType.CLICKHOUSE ? "`" : "\"";
+        return q + ident.replace(q, q + q) + q;
     }
 
     private String rootMessage(Throwable t) {
@@ -566,5 +820,13 @@ public class JdbcRdbmsDriver implements RdbmsDriver {
             cur = cur.getCause();
         }
         return cur.getMessage() != null ? cur.getMessage() : cur.getClass().getSimpleName();
+    }
+
+    private boolean isBlank(String s) {
+        return s == null || s.isBlank();
+    }
+
+    private String nonNull(String s) {
+        return s == null ? "" : s;
     }
 }

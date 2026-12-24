@@ -4,12 +4,14 @@ import io.linkhub.common.enums.DataSourceType;
 import io.linkhub.common.exception.LinkHubException;
 import io.linkhub.spi.DataSourceDriver;
 import io.linkhub.spi.NoSqlDriver;
+import io.linkhub.spi.ObjectStorageDriver;
 import io.linkhub.spi.RdbmsDriver;
 import io.linkhub.spi.SshDriver;
 import io.linkhub.spi.VectorDriver;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -25,11 +27,15 @@ public class DriverRegistry {
         }
     }
 
+    public Set<DataSourceType> registeredTypes() {
+        return Set.copyOf(drivers.keySet());
+    }
+
     public DataSourceDriver getDriver(DataSourceType type) {
         DataSourceDriver driver = drivers.get(type);
         if (driver == null) {
             throw new LinkHubException("DRIVER_NOT_INSTALLED",
-                    "Driver for " + type.getDisplayName() + " is planned in Phase 2 plugin pack.");
+                    "Driver for " + type.getDisplayName() + " is not installed.");
         }
         return driver;
     }
@@ -53,6 +59,13 @@ public class DriverRegistry {
             return vector;
         }
         throw new LinkHubException("INVALID_DRIVER_TYPE", type + " is not a Vector driver");
+    }
+
+    public ObjectStorageDriver getObjectStorageDriver(DataSourceType type) {
+        if (getDriver(type) instanceof ObjectStorageDriver storage) {
+            return storage;
+        }
+        throw new LinkHubException("INVALID_DRIVER_TYPE", type + " is not an Object Storage driver");
     }
 
     public SshDriver getSshDriver() {

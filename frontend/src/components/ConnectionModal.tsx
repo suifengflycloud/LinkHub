@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
   Cpu,
   Database,
   Layers,
@@ -21,24 +22,45 @@ import type {
   EnvironmentTag,
 } from '../types/linkhub';
 
-const TYPE_CATALOG: {
+interface EngineCatalogItem {
   type: DataSourceType;
   label: string;
+  badge?: string;
   category: DataSourceCategory;
   defaultPort: number;
-  ready: boolean;
-}[] = [
-  { type: 'MYSQL', label: 'MySQL', category: 'RDBMS', defaultPort: 3306, ready: true },
-  { type: 'POSTGRESQL', label: 'PostgreSQL', category: 'RDBMS', defaultPort: 5432, ready: true },
-  { type: 'SQLITE', label: 'SQLite', category: 'RDBMS', defaultPort: 0, ready: true },
-  { type: 'REDIS', label: 'Redis / Valkey', category: 'NOSQL', defaultPort: 6379, ready: true },
-  { type: 'QDRANT', label: 'Qdrant Vector', category: 'VECTOR', defaultPort: 6333, ready: true },
-  { type: 'SSH', label: 'SSH / SFTP', category: 'SSH', defaultPort: 22, ready: true },
-  { type: 'ORACLE', label: 'Oracle', category: 'RDBMS', defaultPort: 1521, ready: false },
-  { type: 'CLICKHOUSE', label: 'ClickHouse', category: 'RDBMS', defaultPort: 8123, ready: false },
-  { type: 'MONGODB', label: 'MongoDB', category: 'NOSQL', defaultPort: 27017, ready: false },
-  { type: 'MILVUS', label: 'Milvus', category: 'VECTOR', defaultPort: 19530, ready: false },
+  defaultUser: string;
+  defaultHost: string;
+  defaultDb: string;
+}
+
+const ENGINE_CATALOG: EngineCatalogItem[] = [
+  // Relational (10)
+  { type: 'MYSQL', label: 'MySQL', category: 'RDBMS', defaultPort: 3306, defaultUser: 'root', defaultHost: '127.0.0.1', defaultDb: '' },
+  { type: 'POSTGRESQL', label: 'PostgreSQL', category: 'RDBMS', defaultPort: 5432, defaultUser: 'postgres', defaultHost: '127.0.0.1', defaultDb: 'postgres' },
+  { type: 'SQLITE', label: 'SQLite', category: 'RDBMS', defaultPort: 0, defaultUser: '', defaultHost: '/path/to/database.db', defaultDb: 'main' },
+  { type: 'ORACLE', label: 'Oracle', category: 'RDBMS', defaultPort: 1521, defaultUser: 'system', defaultHost: '127.0.0.1', defaultDb: 'ORCL' },
+  { type: 'SQLSERVER', label: 'SQL Server', category: 'RDBMS', defaultPort: 1433, defaultUser: 'sa', defaultHost: '127.0.0.1', defaultDb: 'master' },
+  { type: 'CLICKHOUSE', label: 'ClickHouse', category: 'RDBMS', defaultPort: 8123, defaultUser: 'default', defaultHost: '127.0.0.1', defaultDb: 'default' },
+  { type: 'DAMENG', label: '达梦 DM', badge: '国产', category: 'RDBMS', defaultPort: 5236, defaultUser: 'SYSDBA', defaultHost: '127.0.0.1', defaultDb: 'SYSDBA' },
+  { type: 'OCEANBASE', label: 'OceanBase', badge: '国产', category: 'RDBMS', defaultPort: 2881, defaultUser: 'root@sys', defaultHost: '127.0.0.1', defaultDb: '' },
+  { type: 'TIDB', label: 'TiDB', badge: '国产', category: 'RDBMS', defaultPort: 4000, defaultUser: 'root', defaultHost: '127.0.0.1', defaultDb: 'test' },
+  { type: 'KINGBASE', label: '人大金仓', badge: '国产', category: 'RDBMS', defaultPort: 54321, defaultUser: 'system', defaultHost: '127.0.0.1', defaultDb: 'test' },
+  // NoSQL (3)
+  { type: 'REDIS', label: 'Redis / Valkey', category: 'NOSQL', defaultPort: 6379, defaultUser: '', defaultHost: '127.0.0.1', defaultDb: '0' },
+  { type: 'MONGODB', label: 'MongoDB', category: 'NOSQL', defaultPort: 27017, defaultUser: '', defaultHost: '127.0.0.1', defaultDb: 'admin' },
+  { type: 'ELASTICSEARCH', label: 'Elasticsearch', category: 'NOSQL', defaultPort: 9200, defaultUser: 'elastic', defaultHost: '127.0.0.1', defaultDb: '' },
+  // Vector (3)
+  { type: 'QDRANT', label: 'Qdrant', category: 'VECTOR', defaultPort: 6333, defaultUser: '', defaultHost: '127.0.0.1', defaultDb: '' },
+  { type: 'MILVUS', label: 'Milvus', category: 'VECTOR', defaultPort: 19530, defaultUser: 'root', defaultHost: '127.0.0.1', defaultDb: 'default' },
+  { type: 'PGVECTOR', label: 'PgVector', category: 'VECTOR', defaultPort: 5432, defaultUser: 'postgres', defaultHost: '127.0.0.1', defaultDb: 'postgres' },
+  // Object Storage (2)
+  { type: 'ALIYUN_OSS', label: '阿里云 OSS', badge: '云存储', category: 'OBJECT_STORAGE', defaultPort: 443, defaultUser: '', defaultHost: 'oss-cn-hangzhou.aliyuncs.com', defaultDb: '' },
+  { type: 'TENCENT_COS', label: '腾讯云 COS', badge: '云存储', category: 'OBJECT_STORAGE', defaultPort: 443, defaultUser: '', defaultHost: 'ap-guangzhou', defaultDb: '' },
+  // SSH (1)
+  { type: 'SSH', label: 'SSH / SFTP', category: 'SSH', defaultPort: 22, defaultUser: 'root', defaultHost: '127.0.0.1', defaultDb: '' },
 ];
+
+type CategoryFilter = 'ALL' | DataSourceCategory;
 
 export function ConnectionModal() {
   const {
@@ -50,15 +72,16 @@ export function ConnectionModal() {
     notify,
   } = useWorkspaceStore();
 
+  const [catFilter, setCatFilter] = useState<CategoryFilter>('ALL');
   const [form, setForm] = useState<ConnectionSaveRequest>({
     name: '',
-    groupName: 'Default',
-    type: 'POSTGRESQL',
+    groupName: 'Workspace',
+    type: 'MYSQL',
     environment: 'DEV',
     host: '127.0.0.1',
-    port: 5432,
+    port: 3306,
     databaseName: '',
-    username: '',
+    username: 'root',
     password: '',
     privateKey: '',
     privateKeyPassphrase: '',
@@ -67,6 +90,7 @@ export function ConnectionModal() {
     readOnly: false,
     sshTunnelId: '',
     notes: '',
+    extraOptions: {},
   });
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -75,6 +99,7 @@ export function ConnectionModal() {
   useEffect(() => {
     if (!connectionModalOpen) return;
     setTestResult(null);
+    setCatFilter('ALL');
     if (editingConnection) {
       setForm({
         id: editingConnection.id,
@@ -94,6 +119,7 @@ export function ConnectionModal() {
         readOnly: editingConnection.readOnly,
         sshTunnelId: editingConnection.sshTunnelId || '',
         notes: editingConnection.notes || '',
+        extraOptions: editingConnection.extraOptions || {},
       });
     } else {
       setForm({
@@ -113,6 +139,7 @@ export function ConnectionModal() {
         readOnly: false,
         sshTunnelId: '',
         notes: '',
+        extraOptions: {},
       });
     }
   }, [connectionModalOpen, editingConnection]);
@@ -120,14 +147,18 @@ export function ConnectionModal() {
   if (!connectionModalOpen) return null;
 
   const sshConnections = connections.filter((c) => c.type === 'SSH' && c.id !== editingConnection?.id);
+  const visibleEngines = catFilter === 'ALL' ? ENGINE_CATALOG : ENGINE_CATALOG.filter((e) => e.category === catFilter);
 
-  const selectType = (item: (typeof TYPE_CATALOG)[number]) => {
+  const selectType = (item: EngineCatalogItem) => {
     setForm((f) => ({
       ...f,
       type: item.type,
       port: item.defaultPort,
-      host: item.type === 'SQLITE' ? '/path/to/database.db' : f.host || '127.0.0.1',
-      username: item.type === 'POSTGRESQL' ? 'postgres' : item.type === 'SSH' ? 'root' : item.type === 'MYSQL' ? 'root' : '',
+      host: item.defaultHost,
+      username: item.defaultUser,
+      databaseName: item.defaultDb,
+      sslEnabled: item.category === 'OBJECT_STORAGE' ? true : f.sslEnabled,
+      extraOptions: {},
     }));
     setTestResult(null);
   };
@@ -179,7 +210,10 @@ export function ConnectionModal() {
 
   const isSqlite = form.type === 'SQLITE';
   const isSsh = form.type === 'SSH';
-  const isVector = form.type === 'QDRANT' || form.type === 'MILVUS';
+  const isOss = form.type === 'ALIYUN_OSS';
+  const isCos = form.type === 'TENCENT_COS';
+  const isObjectStorage = isOss || isCos;
+  const isTokenOptional = form.type === 'QDRANT' || form.type === 'MILVUS' || form.type === 'ELASTICSEARCH' || isObjectStorage;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[3px] p-4">
@@ -187,18 +221,15 @@ export function ConnectionModal() {
         role="dialog"
         aria-modal="true"
         aria-label="Connection Profile"
-        className="w-full max-w-[680px] max-h-[88vh] flex flex-col rounded-xl border overflow-hidden animate-fade-in lh-elevated"
+        className="w-full max-w-[760px] max-h-[90vh] flex flex-col rounded-xl border overflow-hidden animate-fade-in lh-elevated"
         style={{ borderColor: 'var(--border-strong)' }}
       >
         {/* Header */}
-        <div
-          className="px-5 py-3.5 border-b flex items-center justify-between"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
+        <div className="px-5 py-3.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-subtle)' }}>
           <div className="flex items-center gap-2.5">
             <Database size={16} className="text-sky-400" />
             <h2 className="text-[14px] font-semibold">
-              {editingConnection ? 'Edit Connection Profile' : 'New Connection'}
+              {editingConnection ? 'Edit Connection Profile' : 'New Connection (19 Engines Ready)'}
             </h2>
           </div>
           <button onClick={closeConnectionModal} className="lh-btn !px-1.5">
@@ -208,25 +239,49 @@ export function ConnectionModal() {
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {/* Engine Type Grid */}
-          <div>
-            <label className="block text-[11px] font-medium uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
-              Engine / Protocol
-            </label>
+          {/* Category Filter Pills + Engine Grid */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <label className="text-[11px] font-medium uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                Engine / Protocol
+              </label>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'ALL', label: 'All (19)' },
+                    { id: 'RDBMS', label: 'RDBMS (10)' },
+                    { id: 'NOSQL', label: 'NoSQL (3)' },
+                    { id: 'VECTOR', label: 'Vector (3)' },
+                    { id: 'OBJECT_STORAGE', label: 'OSS / COS (2)' },
+                    { id: 'SSH', label: 'SSH (1)' },
+                  ] as const
+                ).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setCatFilter(c.id)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer transition-colors ${
+                      catFilter === c.id ? 'bg-sky-500/18 text-sky-300' : 'hover:bg-white/[0.05]'
+                    }`}
+                    style={catFilter !== c.id ? { color: 'var(--text-muted)' } : undefined}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-5 gap-2">
-              {TYPE_CATALOG.map((item) => {
+              {visibleEngines.map((item) => {
                 const selected = form.type === item.type;
                 return (
                   <button
                     key={item.type}
                     type="button"
-                    disabled={!item.ready}
                     onClick={() => selectType(item)}
                     className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
-                      selected
-                        ? 'border-sky-400 bg-sky-500/12'
-                        : 'hover:border-slate-500/40'
-                    } ${!item.ready ? 'opacity-40 cursor-not-allowed' : ''}`}
+                      selected ? 'border-sky-400 bg-sky-500/12' : 'hover:border-slate-500/40'
+                    }`}
                     style={!selected ? { backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' } : undefined}
                   >
                     <div className="flex items-center justify-between mb-1">
@@ -236,10 +291,19 @@ export function ConnectionModal() {
                         <Cpu size={13} className="text-sky-400" />
                       ) : item.category === 'NOSQL' ? (
                         <Layers size={13} className="text-amber-400" />
+                      ) : item.category === 'OBJECT_STORAGE' ? (
+                        <Cloud size={13} className="text-sky-400" />
                       ) : (
                         <Database size={13} className="text-sky-400" />
                       )}
-                      {!item.ready && <span className="text-[9px] font-mono">P2</span>}
+                      {item.badge && (
+                        <span
+                          className="text-[9px] font-mono px-1 rounded"
+                          style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11.5px] font-medium truncate">{item.label}</div>
                   </button>
@@ -250,14 +314,14 @@ export function ConnectionModal() {
 
           {/* General Metadata */}
           <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-1">
+            <div>
               <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
                 Connection Name
               </label>
               <input
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="e.g. Prod Billing DB"
+                placeholder={isOss ? 'e.g. Prod Assets OSS' : isCos ? 'e.g. Media CDN COS' : 'e.g. Prod Billing DB'}
                 className="lh-input"
               />
             </div>
@@ -268,7 +332,7 @@ export function ConnectionModal() {
               <input
                 value={form.groupName}
                 onChange={(e) => setForm({ ...form, groupName: e.target.value })}
-                placeholder="Default"
+                placeholder="Workspace"
                 className="lh-input"
               />
             </div>
@@ -292,54 +356,100 @@ export function ConnectionModal() {
             </div>
           </div>
 
-          {/* Host / Port / DB */}
+          {/* Endpoint / Host / Port / DB / Bucket */}
           <div className="grid grid-cols-12 gap-3">
-            <div className={isSqlite ? 'col-span-12' : 'col-span-6'}>
+            <div className={isSqlite ? 'col-span-12' : isObjectStorage ? 'col-span-7' : 'col-span-6'}>
               <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
-                {isSqlite ? 'SQLite File Path' : 'Host / IP Address'}
+                {isSqlite
+                  ? 'SQLite File Path'
+                  : isOss
+                  ? 'OSS Endpoint (e.g. oss-cn-hangzhou.aliyuncs.com)'
+                  : isCos
+                  ? 'COS Region (e.g. ap-guangzhou, ap-shanghai)'
+                  : 'Host / IP Address'}
               </label>
               <input
                 value={form.host}
                 onChange={(e) => setForm({ ...form, host: e.target.value })}
-                placeholder={isSqlite ? '/home/user/data.db' : '127.0.0.1'}
                 className="lh-input font-mono"
               />
             </div>
+
+            {!isSqlite && !isObjectStorage && (
+              <div className="col-span-2">
+                <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
+                  Port
+                </label>
+                <input
+                  type="number"
+                  value={form.port ?? ''}
+                  onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
+                  className="lh-input font-mono"
+                />
+              </div>
+            )}
+
             {!isSqlite && (
-              <>
-                <div className="col-span-2">
-                  <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
-                    Port
-                  </label>
-                  <input
-                    type="number"
-                    value={form.port ?? ''}
-                    onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
-                    className="lh-input font-mono"
-                  />
-                </div>
-                <div className="col-span-4">
-                  <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
-                    {isSsh ? 'Default Path (opt.)' : form.type === 'REDIS' ? 'DB Index (0-15)' : 'Database'}
-                  </label>
-                  <input
-                    value={form.databaseName}
-                    onChange={(e) => setForm({ ...form, databaseName: e.target.value })}
-                    placeholder={form.type === 'REDIS' ? '0' : 'postgres'}
-                    className="lh-input font-mono"
-                  />
-                </div>
-              </>
+              <div className={isObjectStorage ? 'col-span-5' : 'col-span-4'}>
+                <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
+                  {isObjectStorage
+                    ? 'Default Bucket (optional)'
+                    : isSsh
+                    ? 'Default Path (opt.)'
+                    : form.type === 'ORACLE'
+                    ? 'Service Name / SID'
+                    : form.type === 'DAMENG'
+                    ? 'Schema (optional)'
+                    : form.type === 'REDIS'
+                    ? 'DB Index (0-15)'
+                    : 'Database'}
+                </label>
+                <input
+                  value={form.databaseName}
+                  onChange={(e) => setForm({ ...form, databaseName: e.target.value })}
+                  placeholder={isCos ? 'my-bucket-1250000000' : isOss ? 'my-oss-bucket' : ''}
+                  className="lh-input font-mono"
+                />
+              </div>
             )}
           </div>
 
-          {/* Auth Credentials (Vault Protected) */}
+          {/* Engine-specific mode options (Oracle SID/Service, OceanBase Tenant Mode) */}
+          {form.type === 'ORACLE' && (
+            <div className="flex items-center gap-3 text-[12px]">
+              <span style={{ color: 'var(--text-secondary)' }}>Oracle Mode:</span>
+              <select
+                value={form.extraOptions?.oracleMode || 'SERVICE'}
+                onChange={(e) => setForm({ ...form, extraOptions: { ...form.extraOptions, oracleMode: e.target.value } })}
+                className="lh-input !w-[180px]"
+              >
+                <option value="SERVICE">Service Name (@//host:port/svc)</option>
+                <option value="SID">SID (@host:port:sid)</option>
+              </select>
+            </div>
+          )}
+
+          {form.type === 'OCEANBASE' && (
+            <div className="flex items-center gap-3 text-[12px]">
+              <span style={{ color: 'var(--text-secondary)' }}>OceanBase Tenant Mode:</span>
+              <select
+                value={form.extraOptions?.tenantMode || 'MYSQL'}
+                onChange={(e) => setForm({ ...form, extraOptions: { ...form.extraOptions, tenantMode: e.target.value } })}
+                className="lh-input !w-[180px]"
+              >
+                <option value="MYSQL">MySQL Tenant Mode</option>
+                <option value="ORACLE">Oracle Tenant Mode</option>
+              </select>
+            </div>
+          )}
+
+          {/* Auth Credentials (AES-256-GCM Vault) */}
           {!isSqlite && (
             <div className="grid grid-cols-2 gap-3">
-              {!isVector && (
+              {form.type !== 'QDRANT' && (
                 <div>
                   <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
-                    Username
+                    {isOss ? 'AccessKey ID' : isCos ? 'SecretId' : form.type === 'OCEANBASE' ? 'Username (user@tenant)' : 'Username'}
                   </label>
                   <input
                     value={form.username}
@@ -348,21 +458,40 @@ export function ConnectionModal() {
                   />
                 </div>
               )}
-              <div className={isVector ? 'col-span-2' : ''}>
-                <label className="block text-[11px] mb-1 flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
-                  <Lock size={11} className="text-emerald-400" />
-                  {isVector ? 'API Key (AES-256-GCM Vault)' : 'Password (AES-256-GCM Vault)'}
-                </label>
-                <input
-                  type="password"
-                  value={isVector ? form.apiToken || '' : form.password || ''}
-                  onChange={(e) =>
-                    setForm(isVector ? { ...form, apiToken: e.target.value } : { ...form, password: e.target.value })
-                  }
-                  placeholder={editingConnection?.hasPassword ? '•••••••• (leave blank to keep stored)' : 'Enter secret'}
-                  className="lh-input font-mono"
-                />
-              </div>
+
+              {form.type !== 'QDRANT' && (
+                <div>
+                  <label className="block text-[11px] mb-1 flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
+                    <Lock size={11} className="text-emerald-400" />
+                    {isOss ? 'AccessKey Secret (Vault)' : isCos ? 'SecretKey (Vault)' : 'Password (AES-256-GCM Vault)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={form.password || ''}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    placeholder={editingConnection?.hasPassword ? '•••••••• (leave blank to keep)' : 'Enter secret'}
+                    className="lh-input font-mono"
+                  />
+                </div>
+              )}
+
+              {isTokenOptional && (
+                <div className="col-span-2">
+                  <label className="block text-[11px] mb-1 flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
+                    <Lock size={11} className="text-emerald-400" />
+                    {isObjectStorage
+                      ? 'STS Security / Session Token (Optional, AES-256-GCM Vault)'
+                      : 'API Key / Bearer Token (Optional, AES-256-GCM Vault)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={form.apiToken || ''}
+                    onChange={(e) => setForm({ ...form, apiToken: e.target.value })}
+                    placeholder="Optional API key or temporary STS token"
+                    className="lh-input font-mono"
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -402,7 +531,7 @@ export function ConnectionModal() {
                   onChange={(e) => setForm({ ...form, sslEnabled: e.target.checked })}
                   className="accent-sky-500"
                 />
-                <span>Require TLS / SSL Encryption</span>
+                <span>Require TLS / HTTPS Encryption</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer text-[12px]">
                 <input
@@ -418,7 +547,7 @@ export function ConnectionModal() {
               </label>
             </div>
 
-            {!isSsh && !isSqlite && (
+            {!isSsh && !isSqlite && !isObjectStorage && (
               <div>
                 <label className="block text-[11px] mb-1" style={{ color: 'var(--text-secondary)' }}>
                   SSH Bastion Tunnel (Transparent Encrypted Port Forward)

@@ -2,10 +2,12 @@ package io.linkhub.server;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.linkhub.common.enums.DataSourceType;
 import io.linkhub.common.exception.SecurityGuardException;
 import io.linkhub.common.model.ConnectionProfile;
 import io.linkhub.common.model.QueryExecuteRequest;
 import io.linkhub.common.model.QueryResult;
+import io.linkhub.core.DriverRegistry;
 import io.linkhub.core.LinkHubWorkspaceService;
 import io.linkhub.storage.AuditLogRepository;
 import io.linkhub.storage.GlobalSearchRepository;
@@ -34,10 +36,21 @@ class LinkHubServerIntegrationTest {
     LinkHubWorkspaceService workspaceService;
 
     @Autowired
+    DriverRegistry driverRegistry;
+
+    @Autowired
     AuditLogRepository auditLogRepository;
 
     @Autowired
     GlobalSearchRepository searchRepository;
+
+    @Test
+    void allNineteenDataSourceDriversAreRegistered() {
+        for (DataSourceType type : DataSourceType.values()) {
+            assertNotNull(driverRegistry.getDriver(type), "Missing driver implementation for " + type);
+        }
+        assertEquals(19, driverRegistry.registeredTypes().size());
+    }
 
     @Test
     void fullStackSandboxQueryMaskingGuardrailsAndAuditChain() {

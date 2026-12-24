@@ -35,7 +35,7 @@ fn generate_256bit_token() -> String {
 
 fn spawn_java_engine(port: u16, token: &str) -> Option<Child> {
     let jar_path = std::env::var("LINKHUB_ENGINE_JAR")
-        .unwrap_or_else(|_| "../../backend/linkhub-server/target/linkhub-server-0.1.0-SNAPSHOT.jar".to_string());
+        .unwrap_or_else(|_| "../../backend/linkhub-server/target/linkhub-server-0.2.0-SNAPSHOT.jar".to_string());
 
     if !std::path::Path::new(&jar_path).exists() {
         return None;

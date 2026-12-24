@@ -13,11 +13,11 @@
 
     <groupId>io.linkhub</groupId>
     <artifactId>linkhub-parent</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.2.0-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>LinkHub Backend Parent</name>
-    <description>Unified, secure, high-performance multi-modal database and SSH client engine</description>
+    <description>Unified, secure, high-performance multi-modal database, vector, SSH, and object storage client engine</description>
 
     <modules>
         <module>linkhub-common</module>
@@ -28,6 +28,7 @@
         <module>linkhub-driver-nosql</module>
         <module>linkhub-driver-vector</module>
         <module>linkhub-driver-ssh</module>
+        <module>linkhub-driver-objectstorage</module>
         <module>linkhub-core</module>
         <module>linkhub-server</module>
     </modules>
@@ -41,7 +42,16 @@
         <mina-sshd.version>2.14.0</mina-sshd.version>
         <mysql-connector.version>9.2.0</mysql-connector.version>
         <postgresql.version>42.7.5</postgresql.version>
+        <ojdbc11.version>23.7.0.25.01</ojdbc11.version>
+        <mssql-jdbc.version>12.10.0.jre11</mssql-jdbc.version>
+        <clickhouse-jdbc.version>0.8.5</clickhouse-jdbc.version>
+        <dameng-jdbc.version>8.1.3.140</dameng-jdbc.version>
+        <oceanbase-client.version>2.4.19</oceanbase-client.version>
+        <kingbase8.version>9.0.1.jre7</kingbase8.version>
         <lettuce.version>6.5.4.RELEASE</lettuce.version>
+        <mongodb-driver.version>5.5.1</mongodb-driver.version>
+        <aliyun-oss.version>3.18.5</aliyun-oss.version>
+        <tencent-cos.version>5.6.283</tencent-cos.version>
     </properties>
 
     <dependencyManagement>
@@ -88,6 +98,11 @@
             </dependency>
             <dependency>
                 <groupId>io.linkhub</groupId>
+                <artifactId>linkhub-driver-objectstorage</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.linkhub</groupId>
                 <artifactId>linkhub-core</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -128,9 +143,49 @@
                 <version>${postgresql.version}</version>
             </dependency>
             <dependency>
+                <groupId>com.oracle.database.jdbc</groupId>
+                <artifactId>ojdbc11</artifactId>
+                <version>${ojdbc11.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.microsoft.sqlserver</groupId>
+                <artifactId>mssql-jdbc</artifactId>
+                <version>${mssql-jdbc.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.clickhouse</groupId>
+                <artifactId>clickhouse-jdbc</artifactId>
+                <version>${clickhouse-jdbc.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dameng</groupId>
+                <artifactId>DmJdbcDriver18</artifactId>
+                <version>${dameng-jdbc.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.oceanbase</groupId>
+                <artifactId>oceanbase-client</artifactId>
+                <version>${oceanbase-client.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>cn.com.kingbase</groupId>
+                <artifactId>kingbase8</artifactId>
+                <version>${kingbase8.version}</version>
+            </dependency>
+            <dependency>
                 <groupId>io.lettuce</groupId>
                 <artifactId>lettuce-core</artifactId>
                 <version>${lettuce.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.aliyun.oss</groupId>
+                <artifactId>aliyun-sdk-oss</artifactId>
+                <version>${aliyun-oss.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.qcloud</groupId>
+                <artifactId>cos_api</artifactId>
+                <version>${tencent-cos.version}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>

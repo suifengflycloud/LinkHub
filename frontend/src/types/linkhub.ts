@@ -1,4 +1,4 @@
-export type DataSourceCategory = 'RDBMS' | 'NOSQL' | 'VECTOR' | 'SSH';
+export type DataSourceCategory = 'RDBMS' | 'NOSQL' | 'VECTOR' | 'SSH' | 'OBJECT_STORAGE';
 
 export type DataSourceType =
   | 'MYSQL'
@@ -7,13 +7,19 @@ export type DataSourceType =
   | 'ORACLE'
   | 'SQLSERVER'
   | 'CLICKHOUSE'
+  | 'DAMENG'
+  | 'OCEANBASE'
+  | 'TIDB'
+  | 'KINGBASE'
   | 'REDIS'
   | 'MONGODB'
   | 'ELASTICSEARCH'
   | 'MILVUS'
   | 'QDRANT'
   | 'PGVECTOR'
-  | 'SSH';
+  | 'SSH'
+  | 'ALIYUN_OSS'
+  | 'TENCENT_COS';
 
 export type EnvironmentTag = 'DEV' | 'TEST' | 'STAGING' | 'PROD';
 
@@ -268,6 +274,38 @@ export interface VectorSearchHit {
   vector: number[] | null;
 }
 
+export interface ObjectBucketInfo {
+  name: string;
+  region: string | null;
+  location: string | null;
+  creationDate: string | null;
+}
+
+export interface ObjectEntry {
+  key: string;
+  name: string;
+  folder: boolean;
+  size: number;
+  etag: string | null;
+  storageClass: string | null;
+  lastModified: string | null;
+}
+
+export interface ObjectListResult {
+  bucket: string;
+  prefix: string;
+  entries: ObjectEntry[];
+  truncated: boolean;
+  nextContinuationToken: string | null;
+}
+
+export interface PresignedUrlResult {
+  bucket: string;
+  key: string;
+  url: string;
+  expiresInSeconds: number;
+}
+
 export interface SystemHealth {
   status: string;
   engine: string;
@@ -278,7 +316,7 @@ export interface SystemHealth {
   vault: VaultStatus;
 }
 
-export type TabKind = 'sql' | 'table-structure' | 'ssh' | 'nosql' | 'vector';
+export type TabKind = 'sql' | 'table-structure' | 'ssh' | 'nosql' | 'vector' | 'object-storage';
 
 export interface WorkspaceTab {
   id: string;

@@ -276,18 +276,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         title: `${conn.name} (SSH)`,
         connectionId: conn.id,
       });
+    } else if (conn.category === 'OBJECT_STORAGE') {
+      get().openTab({
+        id: `storage-${conn.id}`,
+        kind: 'object-storage',
+        title: `${conn.name} (${conn.type === 'ALIYUN_OSS' ? 'OSS' : 'COS'})`,
+        connectionId: conn.id,
+      });
     } else if (conn.category === 'NOSQL') {
       get().openTab({
         id: `nosql-${conn.id}`,
         kind: 'nosql',
-        title: `${conn.name} (Redis)`,
+        title: `${conn.name} (${conn.type})`,
         connectionId: conn.id,
       });
     } else if (conn.category === 'VECTOR') {
       get().openTab({
         id: `vector-${conn.id}`,
         kind: 'vector',
-        title: `${conn.name} (Vector)`,
+        title: `${conn.name} (${conn.type})`,
         connectionId: conn.id,
       });
     } else {

@@ -8,6 +8,9 @@ import io.linkhub.common.model.ConnectionSaveRequest;
 import io.linkhub.common.model.ConnectionTestResult;
 import io.linkhub.common.model.DatabaseObjectSummary;
 import io.linkhub.common.model.NoSqlKeyEntry;
+import io.linkhub.common.model.ObjectBucketInfo;
+import io.linkhub.common.model.ObjectListResult;
+import io.linkhub.common.model.PresignedUrlResult;
 import io.linkhub.common.model.QueryExecuteRequest;
 import io.linkhub.common.model.QueryResult;
 import io.linkhub.common.model.ServerMetrics;
@@ -397,6 +400,91 @@ public class LinkHubWorkspaceService {
     public ServerMetrics collectServerMetrics(String connectionId) {
         ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
         return driverRegistry.getSshDriver().collectMetrics(endpoint);
+    }
+
+    // --- Cloud Object Storage (Aliyun OSS / Tencent COS) ---
+
+    public List<ObjectBucketInfo> listObjectBuckets(String connectionId) {
+        ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
+        List<ObjectBucketInfo> buckets = driverRegistry.getObjectStorageDriver(endpoint.profile().type()).listBuckets(endpoint);
+        connectionRepository.updateLastConnected(connectionId);
+        return buckets;
+    }
+
+    public void createObjectBucket(String connectionId, String bucketName) {
+        ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
+        if (endpoint.profile().readOnly()) {
+            throw new LinkHubException("READ_ONLY_BLOCKED", "Creating bucket is blocked while Read-Only mode is active.");
+        }
+        driverRegistry.getObjectStorageDriver(endpoint.profile().type()).createBucket(endpoint, bucketName);
+        auditLogRepository.append(
+                "OBJECT_BUCKET_CREATE",
+                endpoint.profile().id(),
+                endpoint.profile().name(),
+                endpoint.profile().environment().name(),
+                SqlRiskLevel.MEDIUM,
+                "Created object storage bucket: " + bucketName,
+                endpoint.profile().type().name(),
+                true,
+                0
+        );
+    }
+
+    public ObjectListResult listObjects(String connectionId, String bucket, String prefix, String continuationToken, int maxKeys) {
+        ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
+        return driverRegistry.getObjectStorageDriver(endpoint.profile().type())
+                .listObjects(endpoint, bucket, prefix, continuationToken, maxKeys);
+    }
+
+    public byte[] getObjectBytes(String connectionId, String bucket, String key) {
+        ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
+        return driverRegistry.getObjectStorageDriver(endpoint.profile().type())
+                .getObjectBytes(endpoint, bucket, key, 4 * 1024 * 1024);
+    }
+
+    public void putObjectBytes(String connectionId, String bucket, String key, byte[] content, String contentType) {
+        ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
+        if (endpoint.profile().readOnly()) {
+            throw new LinkHubException("READ_ONLY_BLOCKED", "Object upload/write blocked in Read-Only mode.");
+        }
+        driverRegistry.getObjectStorageDriver(endpoint.profile().type())
+                .putObjectBytes(endpoint, bucket, key, content, contentType);
+        auditLogRepository.append(
+                "OBJECT_PUT",
+                endpoint.profile().id(),
+                endpoint.profile().name(),
+                endpoint.profile().environment().name(),
+                SqlRiskLevel.MEDIUM,
+                "Uploaded object " + bucket + "/" + key,
+                content.length + " bytes",
+                true,
+                0
+        );
+    }
+
+    public void deleteObject(String connectionId, String bucket, String key) {
+        ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
+        if (endpoint.profile().readOnly()) {
+            throw new LinkHubException("READ_ONLY_BLOCKED", "Object deletion blocked in Read-Only mode.");
+        }
+        driverRegistry.getObjectStorageDriver(endpoint.profile().type()).deleteObject(endpoint, bucket, key);
+        auditLogRepository.append(
+                "OBJECT_DELETE",
+                endpoint.profile().id(),
+                endpoint.profile().name(),
+                endpoint.profile().environment().name(),
+                SqlRiskLevel.HIGH,
+                "Deleted object " + bucket + "/" + key,
+                endpoint.profile().type().name(),
+                true,
+                0
+        );
+    }
+
+    public PresignedUrlResult generateObjectPresignedUrl(String connectionId, String bucket, String key, int expiresInSeconds) {
+        ResolvedEndpoint endpoint = endpointResolver.resolveById(connectionId);
+        return driverRegistry.getObjectStorageDriver(endpoint.profile().type())
+                .generatePresignedUrl(endpoint, bucket, key, expiresInSeconds);
     }
 
     private QueryResult applyMaskingIfEnabled(QueryResult raw, boolean maskEnabled, SqlSafetyReport report) {

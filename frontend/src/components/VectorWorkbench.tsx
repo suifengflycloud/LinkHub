@@ -5,7 +5,8 @@ import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import type { VectorCollectionInfo, VectorSearchHit, WorkspaceTab } from '../types/linkhub';
 
 export function VectorWorkbench({ tab }: { tab: WorkspaceTab }) {
-  const { notify } = useWorkspaceStore();
+  const { notify, connections } = useWorkspaceStore();
+  const conn = connections.find((c) => c.id === tab.connectionId);
   const [collections, setCollections] = useState<VectorCollectionInfo[]>([]);
   const [selected, setSelected] = useState<string>('');
   const [vectorInput, setVectorInput] = useState('[0.12, -0.45, 0.88, 0.03]');
@@ -63,7 +64,9 @@ export function VectorWorkbench({ tab }: { tab: WorkspaceTab }) {
       >
         <div className="flex items-center gap-2">
           <Cpu size={14} className="text-sky-400" />
-          <span className="font-medium text-[12.5px]">Vector ANN Search Workbench</span>
+          <span className="font-medium text-[12.5px]">
+            {conn?.type || 'Vector'} ANN Search Workbench
+          </span>
         </div>
         <button onClick={loadCollections} className="lh-btn lh-btn-subtle !h-[26px]">
           <RefreshCw size={12} /> Refresh Collections
