@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Cpu,
   Database,
@@ -94,12 +96,14 @@ export function ConnectionModal() {
   });
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
 
   useEffect(() => {
     if (!connectionModalOpen) return;
     setTestResult(null);
     setCatFilter('ALL');
+    setShowAdvanced(Boolean(editingConnection?.sslEnabled && editingConnection.category !== 'OBJECT_STORAGE'));
     if (editingConnection) {
       setForm({
         id: editingConnection.id,
@@ -157,9 +161,10 @@ export function ConnectionModal() {
       host: item.defaultHost,
       username: item.defaultUser,
       databaseName: item.defaultDb,
-      sslEnabled: item.category === 'OBJECT_STORAGE' ? true : f.sslEnabled,
+      sslEnabled: item.category === 'OBJECT_STORAGE',
       extraOptions: {},
     }));
+    setShowAdvanced(false);
     setTestResult(null);
   };
 
@@ -188,18 +193,19 @@ export function ConnectionModal() {
   };
 
   const handleSave = async () => {
-    if (!form.name.trim()) {
-      notify('error', 'Please enter a connection name');
-      return;
-    }
+    const engineMeta = ENGINE_CATALOG.find((e) => e.type === form.type);
+    const resolvedName =
+      form.name.trim() ||
+      `${engineMeta?.label || form.type} (${form.databaseName?.trim() || form.host || 'local'})`;
     setSaving(true);
     try {
       await api.saveConnection({
         ...form,
+        name: resolvedName,
         sshTunnelId: form.sshTunnelId || null,
       });
       await refreshConnections();
-      notify('success', `Saved "${form.name}" (credentials encrypted with AES-256-GCM)`);
+      notify('success', `Saved "${resolvedName}" (credentials encrypted with AES-256-GCM)`);
       closeConnectionModal();
     } catch (e) {
       notify('error', e instanceof Error ? e.message : 'Failed to save connection');
@@ -518,21 +524,12 @@ export function ConnectionModal() {
             </div>
           )}
 
-          {/* Security & SSH Tunneling */}
+          {/* Protection, SSH Tunnel & Optional Advanced SSL */}
           <div
             className="p-3 rounded-lg border space-y-3"
             style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
           >
             <div className="flex items-center justify-between gap-4">
-              <label className="flex items-center gap-2 cursor-pointer text-[12px]">
-                <input
-                  type="checkbox"
-                  checked={form.sslEnabled}
-                  onChange={(e) => setForm({ ...form, sslEnabled: e.target.checked })}
-                  className="accent-sky-500"
-                />
-                <span>Require TLS / HTTPS Encryption</span>
-              </label>
               <label className="flex items-center gap-2 cursor-pointer text-[12px]">
                 <input
                   type="checkbox"
@@ -545,7 +542,40 @@ export function ConnectionModal() {
                   Read-Only Protection Guard
                 </span>
               </label>
+
+              {!isSqlite && !isSsh && (
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  className="flex items-center gap-1 text-[11.5px] cursor-pointer hover:underline"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>Advanced SSL / TLS</span>
+                </button>
+              )}
             </div>
+
+            {showAdvanced && !isSqlite && !isSsh && (
+              <div
+                className="pt-2 border-t flex items-center justify-between gap-3 text-[12px]"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.sslEnabled}
+                    onChange={(e) => setForm({ ...form, sslEnabled: e.target.checked })}
+                    className="accent-sky-500"
+                  />
+                  <span>
+                    {isObjectStorage
+                      ? 'Use HTTPS Endpoint (Recommended for OSS / COS)'
+                      : 'Force SSL / TLS Encryption (Only for cloud DBs requiring TLS)'}
+                  </span>
+                </label>
+              </div>
+            )}
 
             {!isSsh && !isSqlite && !isObjectStorage && (
               <div>

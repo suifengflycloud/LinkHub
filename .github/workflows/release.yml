@@ -185,6 +185,56 @@ jobs:
       - name: Stage Engine JAR & build minimal jlink JRE (primary arch)
         run: python scripts/prepare-desktop-bundle.py
 
+      - name: Smoke test bundled jlink JRE & Spring Boot Engine startup
+        shell: python
+        run: |
+          import os, platform, socket, subprocess, sys, tempfile, time, urllib.request
+          exe = "java.exe" if platform.system() == "Windows" else "java"
+          java_bin = os.path.abspath(os.path.join("desktop", "src-tauri", "resources", "jre", "bin", exe))
+          jar_path = os.path.abspath(os.path.join("desktop", "src-tauri", "resources", "engine", "linkhub-server.jar"))
+          assert os.path.exists(java_bin), f"Missing bundled java: {java_bin}"
+          assert os.path.exists(jar_path), f"Missing bundled jar: {jar_path}"
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+          data_dir = tempfile.mkdtemp(prefix="linkhub-smoke-")
+          env = os.environ.copy()
+          env["LINKHUB_PORT"] = str(port)
+          env["LINKHUB_SESSION_TOKEN"] = "ci-smoke-token-0123456789abcdef"
+          env["LINKHUB_DEV_MODE"] = "false"
+          env["LINKHUB_DATA_DIR"] = data_dir
+          proc = subprocess.Popen(
+              [java_bin, "-Xms128m", "-Xmx512m", "-Dfile.encoding=UTF-8", "-jar", jar_path],
+              env=env,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          url = f"http://127.0.0.1:{port}/api/v1/system/health"
+          ok = False
+          deadline = time.time() + 35
+          while time.time() < deadline:
+              if proc.poll() is not None:
+                  break
+              try:
+                  with urllib.request.urlopen(url, timeout=1.5) as resp:
+                      body = resp.read().decode("utf-8", errors="replace")
+                      if resp.status == 200 and '"UP"' in body:
+                          print(f"[Smoke Test] PASSED on {platform.system()} ({url}): {body[:200]}")
+                          ok = True
+                          break
+              except Exception:
+                  time.sleep(0.5)
+          proc.terminate()
+          try:
+              out, _ = proc.communicate(timeout=8)
+          except subprocess.TimeoutExpired:
+              proc.kill()
+              out, _ = proc.communicate()
+          if not ok:
+              print("[Smoke Test] FAILED! Engine output:\n" + (out or "<empty>"))
+              sys.exit(1)
+
       - name: Build primary architecture native desktop installers
         working-directory: desktop
         env:
@@ -192,6 +242,13 @@ jobs:
           NO_STRIP: 'true'
         run: |
           npx --yes @tauri-apps/cli@^2.4.0 build --target ${{ matrix.rust_target }} --config src-tauri/tauri.ci.conf.json ${{ matrix.bundle_args }}
+
+      - name: Ensure Rosetta 2 is available for macOS x64 jlink
+        if: matrix.secondary_rust_target != '' && runner.os == 'macOS'
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license || true
+          fi
 
       - name: Setup JDK 21 for secondary architecture (jlink bundled JRE)
         if: matrix.secondary_rust_target != ''

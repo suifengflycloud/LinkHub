@@ -28,9 +28,19 @@ import type {
   VectorSearchHit,
 } from '../types/linkhub';
 
+interface TauriBackendConfig {
+  base_url: string;
+  ws_url: string;
+  session_token: string;
+  ready?: boolean;
+  startup_error?: string | null;
+  log_path?: string | null;
+}
+
 let sessionToken: string | null = null;
 let apiBase = '';
 let wsBase = '';
+let engineReady = false;
 let initPromise: Promise<void> | null = null;
 
 declare global {
@@ -54,26 +64,55 @@ export class ApiError extends Error {
   }
 }
 
+async function queryTauriBackendConfig(): Promise<TauriBackendConfig | null> {
+  if (!window.__TAURI_INTERNALS__?.invoke) return null;
+  try {
+    return await window.__TAURI_INTERNALS__.invoke<TauriBackendConfig>('get_backend_config');
+  } catch {
+    return null;
+  }
+}
+
 export async function initializeClientSession(): Promise<void> {
-  if (sessionToken) return;
+  if (sessionToken && engineReady) return;
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
     // 1. Desktop Tauri 2 IPC Sidecar handshake (production path)
     if (window.__TAURI_INTERNALS__?.invoke) {
-      try {
-        const cfg = await window.__TAURI_INTERNALS__.invoke<{
-          base_url: string;
-          ws_url: string;
-          session_token: string;
-        }>('get_backend_config');
+      const deadline = Date.now() + 45_000;
+      while (Date.now() < deadline) {
+        const cfg = await queryTauriBackendConfig();
+        if (!cfg) break;
+
         apiBase = cfg.base_url;
         wsBase = cfg.ws_url;
-        sessionToken = cfg.session_token;
-        return;
-      } catch {
-        // Fallback to dev proxy bootstrap below
+        if (cfg.session_token) {
+          sessionToken = cfg.session_token;
+        }
+        if (cfg.startup_error) {
+          engineReady = false;
+          throw new ApiError(
+            'ENGINE_START_FAILED',
+            `本地 Java 引擎启动失败：${cfg.startup_error}${cfg.log_path ? `（日志：${cfg.log_path}）` : ''}`,
+            503
+          );
+        }
+        if (cfg.ready && cfg.session_token) {
+          engineReady = true;
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 300));
       }
+      if (sessionToken) {
+        engineReady = true;
+        return;
+      }
+      throw new ApiError(
+        'ENGINE_TIMEOUT',
+        '本地 Java 引擎启动超时，请检查 ~/.linkhub/logs/engine.log 并重试。',
+        503
+      );
     }
 
     // 2. Local browser dev preview handshake
@@ -81,6 +120,7 @@ export async function initializeClientSession(): Promise<void> {
     const json = (await res.json()) as ApiResponse<{ token: string; devMode: boolean }>;
     if (json.success && json.data?.token) {
       sessionToken = json.data.token;
+      engineReady = true;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       wsBase = `${proto}//${window.location.host}`;
     }
@@ -104,21 +144,34 @@ export function getWebSocketSshUrl(connectionId: string, cols: number, rows: num
 
 async function fetchWithColdStartRetry(url: string, init: RequestInit): Promise<Response> {
   let lastError: unknown;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
       return await fetch(url, init);
     } catch (err) {
       lastError = err;
-      if (attempt < 3) {
-        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+      if (attempt < 4) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       }
     }
   }
-  throw lastError;
+  const cfg = await queryTauriBackendConfig();
+  if (cfg?.startup_error) {
+    throw new ApiError(
+      'ENGINE_START_FAILED',
+      `本地 Java 引擎异常：${cfg.startup_error}${cfg.log_path ? `（日志：${cfg.log_path}）` : ''}`,
+      503
+    );
+  }
+  throw new ApiError(
+    'ENGINE_UNREACHABLE',
+    `无法连接本地 LinkHub 引擎 (${apiBase || 'localhost'})${cfg?.log_path ? `，请查看日志：${cfg.log_path}` : ''}`,
+    503,
+    lastError
+  );
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  if (!sessionToken) {
+  if (!sessionToken || !engineReady) {
     await initializeClientSession();
   }
   const headers: Record<string, string> = {

@@ -53,6 +53,8 @@ public class LocalIpcAuthFilter implements Filter {
             res.setHeader("Access-Control-Allow-Credentials", "true");
             res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,PATCH,OPTIONS");
             res.setHeader("Access-Control-Allow-Headers", "Content-Type,X-LinkHub-Token,Authorization");
+            res.setHeader("Access-Control-Allow-Private-Network", "true");
+            res.setHeader("Access-Control-Max-Age", "600");
             res.setHeader("Vary", "Origin");
         }
 
