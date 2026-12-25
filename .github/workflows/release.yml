@@ -40,7 +40,7 @@ jobs:
       - name: Setup JDK 21 (Temurin)
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: '21'
           cache: maven
 
@@ -124,7 +124,7 @@ jobs:
       - name: Setup JDK 21 for primary architecture (jlink bundled JRE)
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: '21'
           architecture: ${{ matrix.java_arch }}
 
@@ -198,17 +198,18 @@ jobs:
               s.bind(("127.0.0.1", 0))
               port = s.getsockname()[1]
           data_dir = tempfile.mkdtemp(prefix="linkhub-smoke-")
+          log_path = os.path.join(data_dir, "smoke.log")
           env = os.environ.copy()
           env["LINKHUB_PORT"] = str(port)
           env["LINKHUB_SESSION_TOKEN"] = "ci-smoke-token-0123456789abcdef"
           env["LINKHUB_DEV_MODE"] = "false"
           env["LINKHUB_DATA_DIR"] = data_dir
+          log_file = open(log_path, "w", encoding="utf-8")
           proc = subprocess.Popen(
               [java_bin, "-Xms128m", "-Xmx512m", "-Dfile.encoding=UTF-8", "-jar", jar_path],
               env=env,
-              stdout=subprocess.PIPE,
+              stdout=log_file,
               stderr=subprocess.STDOUT,
-              text=True,
           )
           url = f"http://127.0.0.1:{port}/api/v1/system/health"
           ok = False
@@ -227,11 +228,14 @@ jobs:
                   time.sleep(0.5)
           proc.terminate()
           try:
-              out, _ = proc.communicate(timeout=8)
+              proc.wait(timeout=8)
           except subprocess.TimeoutExpired:
               proc.kill()
-              out, _ = proc.communicate()
+              proc.wait()
+          log_file.close()
           if not ok:
+              with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
+                  out = rf.read()
               print("[Smoke Test] FAILED! Engine output:\n" + (out or "<empty>"))
               sys.exit(1)
 
@@ -254,7 +258,7 @@ jobs:
         if: matrix.secondary_rust_target != ''
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: '21'
           architecture: ${{ matrix.secondary_java_arch }}
 
